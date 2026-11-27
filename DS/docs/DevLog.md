@@ -15,6 +15,7 @@ to the Nintendo DS. It plays MIDI files from the SD card on a plain DS, with no 
 | Max polyphony (drums) | **48 voices** (software mixer on the ARM7, `DRUM_VOICES`; at most 3 overlapping hits of the same instrument) |
 | Total | **176 voices** (128 melody + 48 drums) |
 | Output | **Stereo 32728 Hz; the DS's 10-bit output raised to the equivalent of 11–13 bits by carrying the rounding error forward** (+19 dB below 1 kHz, +11 dB at 1–2 kHz, +5 dB at 2–4 kHz) |
+| Stereo | CC10 pan as **level difference + interaural time difference** (±0.5 ms at the extremes). Pianos without a pan setting are spread by keyboard position (±0.25 ms). The time difference is applied only to harmonics below 1.5 kHz |
 | Voices | All 128 GM programs. **Every program has its own harmonic data for each semitone** (88 piano notes + 120 programs × 73 notes from C1 to C7; 8849 voices in total) |
 | Voice source | Harmonics extracted from a SoundFont (GeneralUser GS) with our own tool `tools/gm_extract`. Two spectra, early and late, make the timbre change over time. Piano includes string inharmonicity |
 | Drums | GM standard kit, 61 sounds (notes 27–87), 22050 Hz PCM (ADPCM decoded at start-up) |
@@ -23,7 +24,7 @@ to the Nintendo DS. It plays MIDI files from the SD card on a plain DS, with no 
 | Note on / off timing | Drums are sample-accurate to the MIDI timing. Melody notes can start and be released in the middle of a hop (release spread 1.5 ms) |
 | Latency | About 60–90 ms (1–2 hops synthesized in advance + half a hop to center the attack + 7.8 ms of automatic-gain look-ahead) |
 | Automatic gain | Yes (raises quiet songs so they are not buried in the 10-bit output noise, lowers 128-note chords so they do not clip; ×1/8 to ×6, with look-ahead) |
-| Songs | `.mid` files in the SD root and `/midi/` (SMF format 0 / 1, up to 64 tracks, up to 128 songs). Titles from `SongList.txt` |
+| Songs | `.mid` files in the SD root and `/midi/` (SMF format 0 / 1, up to 64 tracks, up to 128 songs). Titles from `SongList.txt`. **Read from the SD card a little at a time, so there is practically no limit on song size** (the black MIDI Grains of Sand, 200,000 notes, plays) |
 
 **Measured load** (melonDS 1.1; share of one ARM9 hop = 31.3 ms; above 100% the audio drops out)
 
@@ -169,8 +170,9 @@ copied as is (Shinonome fonts, public domain). The u8g2 library is not used; onl
 | Tap the seek bar on the bottom screen | Play from that point (also starts playback when stopped; added 2026-11-27) |
 | Tap above the seek bar | Switch between the cover image and the song information (when there is an image; added 2026-11-27) |
 | Y (A key) / X (S key) / R (W key) / ↓ / ↑ | Listening comparisons: toggle time-varying timbre (T) / piano inharmonicity (I) / exact harmonic placement (P, off by default) / re-strike (S) / phase from a common clock (F) |
-| Tap the upper half of the bottom screen in the debug view | Toggle automatic gain (`G+` / `G-` on the bottom line; on by default) |
-| Tap the lower half of the bottom screen in the debug view | Toggle noise shaping (11-bit-equivalent output) (`N+` / `N-` on the bottom line; on by default) |
+| Tap the top third of the bottom screen in the debug view | Toggle automatic gain (`G+` / `G-` on the bottom line; on by default) |
+| Tap the middle third of the bottom screen in the debug view | Toggle noise shaping (11-bit-equivalent output) (`N+` / `N-` on the bottom line; on by default) |
+| Tap the bottom third of the bottom screen in the debug view | Toggle time-difference stereo (`W+` / `W-` on the bottom line; on by default; added 2026-11-27) |
 | SELECT (Backspace) | Bottom screen: song information ⇔ debug view |
 | L (Q key) | Switch to DEMO mode |
 | B (Z key) | Reset the peak-load display |
@@ -190,11 +192,13 @@ copied as is (Shinonome fonts, public domain). The u8g2 library is not used; onl
 ### Loading and playing MIDI (`midi.c`, `player.c`)
 
 The original `midi_player.cpp` "played while reading a little at a time" to suit the RP2040's small RAM.
-The DS has 4 MB of RAM, so the design was changed to **read the whole song before playing**.
+The DS version first changed this to "read the whole song before playing", but black MIDI did not fit in memory, so
+**on 2026-11-27 it went back to "playing while reading a little at a time from the SD card"**, like the original (see "Reading songs from the SD card a little at a time" below).
 
-1. Read the whole file and extract Note On / Note Off / Program Change / control changes / pitch bend / tempo from every track.
-2. Sort by tick (same tick: by track order, then order of appearance), apply tempo changes and **convert to sample positions (at the output rate of 32728 Hz)**.
-3. During playback, just before each hop is synthesized, trigger "the events that fall in that hop" (`player_tick`).
+1. When a song is chosen, the file is skimmed once to collect only the tempo changes, the song length, the instruments used and some counts (`midi_open`).
+2. During playback, small per-track readers read from the SD card; the tracks are merged in tick order (same tick: by track order, then order of appearance),
+   **converted to sample positions (at the output rate of 32728 Hz)**, and put into a ring buffer (the "bins") (`midi_fill`).
+3. Just before each hop is synthesized, "the events that fall in that hop" are taken from the ring and triggered (`player_tick`).
    Event timing is per hop (31.3 ms; 42.7 ms at 24 kHz), exactly aligned with when the sound comes out.
 
 Rules kept from the original:
@@ -597,7 +601,7 @@ Report: "Overall there is noticeable noise like a crackling record. It has got w
    range ×0.5 to ×6 (−6 to +15.6 dB). Each song starts at ×6.
    - Results (SNR after truncating to 10 bits): La Campanella **27.8 → 42.4 dB** (quiet passages 18.4 → 33.3 dB), Bond quiet passages 27.0 → 31.3 dB.
    - Loud songs are turned down instead, so they hit the soft clipper less (FREEDOM DiVE runs around ×0.75).
-   - Load: about +30k cycles in the windowing stage (+1.5%). The debug view shows `AGC x gain` and the bottom line `G+`; tap the upper half of the bottom screen in the debug view to toggle it.
+   - Load: about +30k cycles in the windowing stage (+1.5%). The debug view shows `AGC x gain` and the bottom line `G+`; tap the top third of the bottom screen in the debug view to toggle it.
    - Side effect: long soft passages are raised slowly (the dynamic range shrinks a little).
 5. **Re-measured (night of 2026-11-27, after noise shaping)**: re-checked following the suggestion to "isolate the problem by just streaming a waveform from RAM by DMA".
    The DS sound channels already have the hardware read the ring buffer in main RAM (8 KB each for left and right = 4 hops) by itself,
@@ -651,7 +655,7 @@ Report: overflow noise appears easily with high polyphony. Suggestion: look at t
 
      No tones at particular pitches (idle tones) appear in the noise (the difference between the maximum and median of the noise spectrum is 6 dB, previously 7 dB).
    - Load: the output stage was rewritten as a whole (removing the division in the gain ramp), so even with the error carried forward it stays at about 270k cycles per hop, as before.
-   - Toggled by tapping the lower half of the bottom screen in the debug view (`N+` / `N-` on the bottom line). `#define START_NO_NS` turns it off at start-up.
+   - Toggled by tapping the middle third of the bottom screen in the debug view (`N+` / `N-` on the bottom line). `#define START_NO_NS` turns it off at start-up.
    - Real hardware uses the same formula (GBATEK), so the effect should be the same (not checked). Use melonDS with audio interpolation set to "None" (the default)
      (interpolation moves values away from the middle of the steps and reduces the effect).
 
@@ -674,6 +678,84 @@ Report: overflow noise appears easily with high polyphony. Suggestion: look at t
   in step with `start_hop × 1024`, so the difference is always correct). `stream_ticks()` is now used only for differences (load measurement).
 - Checked (melonDS): for testing, `TEST_HOP_START` was defined to start the hop number 44 seconds before the wrap, and the 1812 Overture was played.
   Before the fix, at 1:11 the keys lit up but no notes appeared (reproduced); after the fix, notes keep flowing even at 2:08.
+
+### Reading songs from the SD card a little at a time (2026-11-27; black MIDI support; from the suggestion "prepare bins, read sequentially, and refill emptied bins with new notes")
+
+Report: the black MIDI "Grains of Sand" (Andrew Huang) placed on the SD card would not play.
+
+- **The cause was memory**: with the read-the-whole-song design, Grains of Sand (1.4 MB, 205,000 notes, 426,000 events) needed
+  about 6.4 MB while loading (the file + the unconverted table) and about 2.4 MB for the note-display list. The DS has about 1.8 MB free.
+  The synthesis load is not a problem (at most 45 notes held at once, 532 note-ons per second).
+- **Design (bins = a ring buffer)** (`midi.c` / `midi.h`):
+  - Per-track readers (64 KB in total, split by the number of tracks; at least 1 KB per track) read the file from the SD card a little at a time,
+    merge all tracks in tick order (same tick: by track order, then order of appearance), and put events converted to sample positions into the ring.
+  - The ring holds 65,536 events (512 KB; smaller if that cannot be allocated). There are three readers (playback, the 1-hop drum look-ahead, and the note display 1.5 s ahead),
+    each reading by sequence number. **What playback has passed is freed** (`midi_release`), and the main loop reads ahead to 2 s every frame (`player_pump`).
+  - Timing: when the song is chosen, the skim collects the tempo changes of all tracks into a table (`tempo_map`), and tick → sample is computed from it,
+    with exactly the same integer arithmetic as the old one-shot conversion (Σ Δtick × tempo, × 32728 ÷ (tpb × 10⁶)).
+  - The memory needed is almost constant regardless of song length (about 0.6 MB + the tempo table).
+- **Note display** (`notes_view.c`): the whole-song note list is gone. The display reads the same ring with its own sequence number, adds notes to "held notes" on note-on,
+  and sets their ends on note-off (the newest note with the same channel and pitch) while drawing new lines. Lines whose time has not yet been read from the SD card are not drawn until it has.
+- **Seeking** (`player_seek`): the file is read from the start to apply programs, volume, pedal and bend up to the target, and the notes held at that point (up to 512)
+  are handed to the note display (long-note bars continue from where they are). Reading up to the target takes time, so audio is muted meanwhile (`stream_mute_begin/end`).
+- **Checked on a PC**: the old `midi.c` (stable version) and the new `midi.c` were compiled on the same PC, and for all 13 songs on the SD card the event sequences
+  (including Grains of Sand with 426,000 events and La Campanella with 1235 tempo changes) and the length and counts were **byte-identical**. This was checked while reading and freeing the ring in small steps, wrapping it many times.
+- **Checked (melonDS)**
+
+  | Song | Load | Result |
+  |---|---|---|
+  | Grains of Sand (205,000 notes, 6:24) | 2.56 s (skim) | Played to the end, **no underruns**, peak 79.3% (116–123 notes and about 1300 harmonics at once; note-ons alone peak at 420k cycles in one hop). Moves on to the next song at the end |
+  | 〃 seek to 90% | — | Plays from around 5:45, no underruns |
+  | 1812 Overture (30,000 notes) | **0.46 s** (previously 1.58 s) | Seek to 50%: plays from around 7:14, no underruns, long-note bars continue |
+- For investigation: `#define START_SEEK_PCT n` (seek to n% five seconds after start-up); the song line in the debug view shows `trk <tracks> <load time>`.
+- Limits: still up to 64 tracks (some black MIDIs have hundreds). Seeking reads the file from the start up to the target,
+  so the silence grows with song size (near the end of Grains of Sand, probably a little over 2 s, about the same as the skim; not measured). The SD read speed on real hardware has not been checked.
+
+### Bug fix: with black MIDI, the note display flickered and some notes did not sound (2026-11-28)
+
+Report: the note display flickers (is the screen being rebuilt while reading from the SD card, or is there a periodic addressing error?).
+Some notes do not sound (is the voice buffer overflowing?).
+
+- **Cause of the flicker**: the per-frame read-ahead from the SD card (`player_pump`) had been placed **before** the note-display update.
+  The note display assumes it rewrites the scroll position right after VBlank, so when SD reading delayed it, the scroll position changed while the screen was being drawn,
+  and the picture shifted between the top and bottom. Also, lines not yet read were left undrawn, so old content from the previous lap (256 lines earlier) could show.
+  - Fix: the read-ahead now comes **after** the note display. Lines not yet read are cleared for now (and redrawn once read).
+- **Cause of the missing notes** (exactly as suggested, "the slots overflowed"): when all 128 polyphony slots were full, the quietest note was replaced,
+  but a note struck in the current hop has not sounded yet, so its level counts as 0. When several new notes arrived in a hop with the slots full,
+  each one replaced the previous new note, and only one new note per hop survived.
+  Grains of Sand has 532 notes per second with a median length of 25 ms, and the release tails (about 0.5 s until silent) keep all 128 slots full.
+  - Fix (`synth_note_on`): notes that have not sounded yet (st 1) are never replaced. The quietest released note (a tail) is replaced first,
+    otherwise the quietest held note.
+  - The debug view's event line shows `ev st<replaced>/<held notes stopped>/<lost before sounding>`. For comparison, `#define STEAL_OLD` at the top of `synth.arm.c`.
+  - Checked (melonDS, first 94 s of Grains of Sand):
+
+    | Method | Replaced | Held notes stopped | Notes lost before sounding |
+    |---|---|---|---|
+    | Before | 823 | 0 | **823** (every replacement) |
+    | After | 4667 | 0 | **0** |
+- Notes below A0 (448 in Grains of Sand) are not played, as in the original.
+
+### Bug fix: striking the same note twice, the later note was stopped by the earlier note's note-off (2026-11-28)
+
+- **Cause**: a note-off released **every** note with the same channel and pitch. In songs that strike the same note again while it is held (unison, black MIDI),
+  "strike → strike the same note again → the first note-off" also stopped the second note (still held).
+  On top of that, re-strike (S) stops the first note at the second strike, so nothing sounded at that pitch from the first note-off until the second.
+- **Fix** (`synth_note_off` / `synth_note_on`):
+  - A note-off releases **only the oldest of the held notes** with the same channel and pitch.
+  - When the same note is struck again while the previous one has not had its note-off yet (it is stopped by re-strike or merged by re-trigger),
+    **one note-off is swallowed** later so that it does not stop the new note (`off_owed[channel][pitch]`). Cleared by all-notes-off (CC120/123) and on song changes.
+- **Effect** (replayed from the event sequence on a PC: a pitch should sound while "struck > released"; the time it should sound but nothing does, summed):
+
+  | Song | Before | After |
+  |---|---|---|
+  | Grains of Sand | **1533 s** | 0 |
+  | 1812 Overture | **60 s** | 0 |
+  | La Campanella | 2 s | 0 |
+  | Bond, FREEDOM DiVE, Galaxy Express 999 | 0 | 0 |
+- **Checked (melonDS, recording what the PC played)**: the same note struck at 0.5 s and 1.0 s, with note-offs at 1.1 s and 2.5 s. Level of the second note after the first note-off:
+  piano −43.9 dB → **−12.5 dB** (keeps sounding while decaying), organ −24.3 dB → **−2.9 dB**. Grains of Sand for 94 s: no underruns, no notes lost before sounding, peak 64.6%.
+  For comparison, `#define NOTEOFF_OLD` at the top of `synth.arm.c` (the old rule).
+- The recording feature (`START_CAPTURE`) could not save, because the SD folder had grown and melonDS's SD image had no room to write 1 MB, so the PC-side recording (WASAPI loopback) was used instead.
 
 ### English user interface (2026-11-27)
 
@@ -735,6 +817,37 @@ Request: "If the SD folder has a JPEG with the same name apart from the extensio
   | Test song + progressive JPEG | Not shown (the reason appears in the debug view) | 0 | — |
 - The `cover` line in the debug view shows the image size, the reduction factor and the time taken to decode (or the error).
 - Memory: the 96 KB of pixels is allocated each time a song is loaded and freed before the next song is loaded (to leave memory for reading large MIDI files). About 30 KB of tables while decoding.
+
+### Time-difference stereo (2026-11-27; from the question "is stereo by phase difference possible?", ideas A and B)
+
+- **How**: delaying the right channel by τ is the same as delaying the phase of a harmonic at frequency f by 2πfτ in the right channel only. The synthesis builds
+  `Z = L + jR` with a single complex iFFT, so placing each harmonic with **phase +πfτ on the left and −πfτ on the right** (keeping the overall timing unchanged)
+  adds an interaural time difference (ITD) without any extra iFFTs. The phase is 2^32 per turn, so
+  offset = harmonic bin position (16.16) × factor, multiplied in 32 bits (the overflow is a whole number of turns, so the angle is still correct).
+  The offset is constant per note, so phases join up across hops, and it works together with "phase from a common clock (F)".
+- **A. Pan (CC10)**: a time difference is added to the level-difference pan (unchanged). Pan 0 (left) gives +0.5 ms (right delayed), 127 (right) −0.49 ms, center 0.
+- **B. Keyboard position**: only for piano voices (GM category 0 = programs 0–7) on channels whose CC10 is centered (64):
+  +0.25 ms (to the left) at A0, 0 at the middle of the keyboard, −0.25 ms (to the right) at C8. Solo piano without pan settings spreads left and right.
+- **Only harmonics below 1.5 kHz** (below bin 94) get the time difference. People judge direction from the interaural phase difference only up to about 1.5 kHz; above that they use level differences.
+  At first every harmonic got it, but with 128 piano notes (the heaviest case, with B on every note) harmonic placement grew by 21%, the peak reached 82.8%, and re-striking 128 notes every 2 s caused 12 underruns.
+  Limiting it to below 1.5 kHz brought underruns to 0. It also avoids cancellation in the treble when left and right are summed (the DS's own speakers, or listening in mono).
+- The time differences are smaller than the ear's maximum (about 0.65 ms), because summing left and right creates notches every 1/(2τ) Hz (1 kHz, 3 kHz… for 0.5 ms).
+  The effect is strong on headphones and small on the DS's own speakers. Drums (PCM from the ARM7) still use level difference only.
+- On by default. Toggle by tapping the bottom third of the bottom screen in the debug view (`W+` / `W-` on the bottom line). `#define START_NO_ITD` turns it off at start-up.
+  To keep the bottom line within 30 characters, `CPU 34/47%` became `CPU34/47%`.
+- **Checked** (the DS output was recorded and the delay measured by cross-correlating left and right; + means the right is later)
+
+  | Segment | Expected | Measured (on) | Measured (off) | Right / left level |
+  |---|---|---|---|---|
+  | Piano C2, center | +5.37 samples (+164 µs) | **+5.34** | +0.05 | 1.01 |
+  | Piano C6, center | −3.67 (−112 µs) | **−3.69** | +0.04 | 1.01 |
+  | Piano C4, center | +0.85 (+26 µs) | **+0.87** | +0.04 | 1.02 |
+  | Strings C4, pan 32 | +8.18 (+250 µs) | **+8.19** | +0.05 | 0.51 |
+  | Organ C4, pan 100 | −9.20 (−281 µs) | **−9.06** | +0.02 | 2.18 |
+
+  At pan 0 the right channel is almost silent from the level difference (0.07), so the time difference does not affect what is heard.
+- **Load** (melonDS): 128 piano notes (re-struck every 2 s): off peak 74.0% → on 79.5% (harmonic-placement peak 880k → 1,010k cycles), no underruns.
+  FREEDOM DiVE for 69 s: peak 66.6%, no underruns.
 
 ### Measurements: stream (melonDS 1.1, 2026-11-26)
 
@@ -807,7 +920,7 @@ iFFTMIDI/
 ├─ run.ps1           start in melonDS
 ├─ arm9/source/      ARM9: iFFT synthesis, MIDI parsing, screens
 │   ├─ main.c           mode switching, screens, benchmark
-│   ├─ midi.h / midi.c           reading SMF (all tracks merged into one in time order)
+│   ├─ midi.h / midi.c           reading SMF from the SD card a little at a time (per-track readers, merged in time order, ring buffer)
 │   ├─ player.h / player.c       finding songs (NitroFS / SD) and playback
 │   ├─ demo.h / demo.c           test phrase (DEMO mode)
 │   ├─ screens.h / screens.c     top/bottom screen setup (BG assignment, debug-view switching)

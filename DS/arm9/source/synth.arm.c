@@ -75,6 +75,7 @@ typedef struct
     uint8_t  rel_first;     // 1: 離鍵後の最初のフレーム (減衰を rel_f 乗にする)
     uint16_t rel_f;         // 離鍵後の最初のフレームの減衰の指数 (Q15、32768 = 1 ホップ分)
     uint16_t rel_o;         // アタック前に離鍵されたときの、ホップの中の位置
+    int16_t  key_itd_us;    // 鍵盤の位置による左右の時間差 (µs。ピアノ系だけ。+ = 右が遅れる = 左寄り)
 } note_t;
 
 // ノートオンを整数演算だけにするための事前計算表 (DS には FPU がなく、
@@ -92,11 +93,58 @@ static uint8_t  ch_sustain[SYNTH_CHANNELS];   // ダンパーペダル
 static uint32_t ch_bend[SYNTH_CHANNELS];      // 周波数の倍率 (16.16, 65536 = ベンドなし)
 static int32_t  ch_pan_l[SYNTH_CHANNELS];     // パン (CC10) の左右の係数 (Q15, GAIN_ONE = 1.0)
 static int32_t  ch_pan_r[SYNTH_CHANNELS];
+static int16_t  ch_itd_us[SYNTH_CHANNELS];    // パンによる左右の時間差 (µs。+ = 右が遅れる = 左寄り)
+static uint8_t  ch_pan_center[SYNTH_CHANNELS]; // パンが中央 (CC10 = 64): 鍵盤の位置による広がりを使う
 static int32_t  mix_gain_l = GAIN_ONE, mix_gain_r = GAIN_ONE;   // ドラム (足し込む波形) のパン
+
+// ---- 時間差によるステレオ (DS 版で追加) ----
+// 音量差だけのパンに、左右の到達時間の差 (ITD) を足す。右を τ 遅らせるのは、周波数 f の倍音の位相を
+// 右だけ 2πfτ 遅らせるのと同じなので、倍音を置くときに左 +πfτ、右 −πfτ の位相を足す (全体の時刻は動かない)。
+// 位相は 2^32 で 1 周なので、Δ/2 = 倍音の bin 位置 (16.16) × (bin 間隔 × τ/2 × 2^16) を 32 ビットで掛ければよい
+// (あふれた分は 1 周の整数倍なので、そのまま正しい角度になる)。iFFT の回数は増えない。
+//   A. パン (CC10): 端で ±ITD_PAN_US。音量差のパンはそのまま
+//   B. 鍵盤の位置: パンが中央のチャンネルのピアノ系 (GM 0〜7) だけ、A0 で左・C8 で右に ±ITD_KEY_US
+// 時間差は大きいほど左右に分かれるが、左右を足す (スピーカーが近い・モノラルで聞く) と 1/(2τ) Hz ごとに
+// 打ち消し合う谷ができるので、人の耳の最大 (約 0.65ms) より控えめにしてある。
+// 時間差を付けるのは 1.5kHz より下の倍音だけ (bin 94 未満)。人は両耳の位相差で方向を聞き分けるのが約 1.5kHz までで、
+// それより上は音量差で聞いている (二重説)。上の倍音は音量差のパンだけにすると、負荷が減り (128 音のピアノで
+// 倍音配置 +21% → 数%)、左右を足したときの打ち消し合いも高音で起きない。
+#define ITD_PAN_US 500
+#define ITD_KEY_US 250
+#define ITD_MAX_BIN 94
+// bin 間隔 (32728.5 / 2048 Hz) × 1µs × 2^32 / 2 (左右に半分ずつ) を 16.16 で。≒ 1.047 × 2^16 / 2
+#define ITD_HALF_PER_US_Q16 34319
+static bool feat_itd = true;
+
+// 同時発音の枠の置き換えの回数 (デバッグ表示用): 置き換えた回数 / そのうち、まだ鳴っていない音を置き換えた回数
+static uint32_t steal_count, lost_count, held_stolen;
+
+void synth_steal_stats(uint32_t *steals, uint32_t *held, uint32_t *lost)
+{
+    *steals = steal_count;
+    *held = held_stolen;
+    *lost = lost_count;
+}
 static uint32_t semi_q16[97];                 // 2^(k/12)    k = -48..48 (16.16)
 static uint32_t cent_q16[100];                // 2^(c/1200)  c = 0..99   (16.16)
 
 static note_t notes[SYNTH_MAX_POLY];
+
+// まだノートオフを受け取っていない (押されている) 音か。
+//   st 1 (アタック前): 離鍵の予約 (off_pending) がなければ押されている
+//   st 2 (打鍵中)   : ホップの途中の離鍵待ち (rel_wait) でも、ペダルで伸ばしている (pedal_held) のでもなければ押されている
+static inline bool held_unreleased(const note_t *n)
+{
+    if (n->st == 1)
+        return !n->off_pending;
+    if (n->st == 2)
+        return !n->rel_wait && !n->pedal_held;
+    return false;
+}
+
+// 読み捨てるノートオフの数 (チャンネル × 音高)。同じ音を打ち直したとき、前の音 (まだノートオフ前) はその場で止めるか
+// 新しい音とまとめるので、前の音のノートオフが後で来ても新しい音を止めないようにする
+static uint8_t off_owed[32][128];
 
 // ---- ホップの途中で鳴り始める音 (DS 版で追加) ----
 // 合成は 1 ホップ (1024 サンプル = 31ms) ごとなので、元はノートオンがホップの頭にそろい、発音の時刻が最大 31ms ずれていた
@@ -318,6 +366,10 @@ void synth_note_on(uint8_t midi, uint8_t vel, uint16_t voice_idx, uint8_t channe
         uint32_t k = note_key[i];
         if (k == key)
         {
+            // 前の音はまだノートオフを受け取っていない: そのノートオフは後で来るが、前の音はここで止める (または
+            // 新しい音とまとめる) ので、来たときに新しい音を止めないよう 1 回分読み捨てる (off_owed。2026-11-28)
+            if (held_unreleased(&notes[i]) && off_owed[channel & 31][midi] < 255)
+                off_owed[channel & 31][midi]++;
             if (restrike)
             {
                 if (notes[i].st != 3)
@@ -336,12 +388,47 @@ void synth_note_on(uint8_t midi, uint8_t vel, uint16_t voice_idx, uint8_t channe
         slot = free_slot;
     if (slot < 0)
     {
-        // 空きがなければ一番小さい音を置き換える
-        int mi = 0;
+        // 空きがなければ置き換える (2026-11-27 修正):
+        //   まだ一度も鳴っていない音 (st 1 = このホップで打鍵したばかり。音量は 0 のまま) は対象にしない。
+        //   元は「一番小さい音」を選んでいたので、枠が埋まったホップで新しい音を続けて打つと、
+        //   直前に入れた新しい音 (音量 0) ばかりが置き換えられ、そのホップの新しい音が 1 つしか残らなかった
+        //   (ブラック MIDI で「鳴らない音」になっていた)。
+        //   離鍵した音 (st 3) の一番小さいものを先に、なければ押されている音の一番小さいものを選ぶ。
+        int mi = -1;
+        int32_t best = 0;
+#ifdef STEAL_OLD   // 比較用: 修正前の選び方
+        mi = 0;
         for (int i = 1; i < SYNTH_MAX_POLY; i++)
             if (note_env[i] < note_env[mi])
                 mi = i;
+        (void)best;
+#else
+        for (int i = 0; i < SYNTH_MAX_POLY; i++)
+        {
+            if (notes[i].st == 1)
+                continue;
+            int32_t v = note_env[i] + (notes[i].st == 3 ? 0 : 65536);
+            if (mi < 0 || v < best)
+            {
+                mi = i;
+                best = v;
+            }
+        }
+        if (mi < 0)
+        {
+            // 128 枠すべてがこのホップの新しい音 (1 ホップに 128 音以上): 元どおり一番小さい音
+            mi = 0;
+            for (int i = 1; i < SYNTH_MAX_POLY; i++)
+                if (note_env[i] < note_env[mi])
+                    mi = i;
+        }
+#endif
         slot = mi;
+        steal_count++;
+        if (notes[mi].st == 1)
+            lost_count++;   // まだ一度も鳴っていない音を置き換えた (その音は鳴らずに消える)
+        else if (notes[mi].st == 2)
+            held_stolen++;  // 押されている (離鍵前の) 音を途中で止めた
     }
 
     note_t *n = &notes[slot];
@@ -369,6 +456,8 @@ void synth_note_on(uint8_t midi, uint8_t vel, uint16_t voice_idx, uint8_t channe
     n->onset_q15 = retrigger ? 32767 : onset_tab[ev_off];
     n->rel_wait = 0;
     n->rel_first = 0;
+    // 鍵盤の位置による広がり (ピアノ系だけ): 鍵盤の中央 (64.5) から端 (A0 = 21 / C8 = 108) までで 0 → ±ITD_KEY_US
+    n->key_itd_us = (vm->category == 0) ? (int16_t)((129 - 2 * (int)midi) * ITD_KEY_US / 87) : 0;
     if (!retrigger)
     {
         note_env[slot] = 0;
@@ -440,26 +529,57 @@ static void release_note(note_t *n, uint16_t o)
     }
 }
 
+// ノートオフ (2026-11-28 変更): 同じチャンネル・同じ音高で押されている音のうち、一番古い 1 つだけを離鍵する。
+// 元は該当する音をすべて離鍵していたので、同じ音を重ねて打つ曲 (ユニゾン、ブラック MIDI) では 1 つ目のノートオフが
+// 後から打った音まで止めていた (「鳴っているべき音高が鳴っていない」時間の合計が、イベント列からの再現で
+// Grains of Sand 1533 秒、1812 年 60 秒 → この規則で 0)。打ち直しで先に止めた音のノートオフは読み捨てる (off_owed)。
 void synth_note_off(uint8_t midi, uint8_t channel)
 {
     const uint16_t o = take_offset();
+    if (midi > 127)
+        return;
+#ifdef NOTEOFF_OLD   // 比較用: 元の規則 (該当する音をすべて離鍵)
+    {
+        const uint32_t w = NOTE_KEY(channel, 0, midi);
+        const bool pd = channel < SYNTH_CHANNELS && ch_sustain[channel];
+        for (int i = 0; i < SYNTH_MAX_POLY; i++)
+            if ((note_key[i] & NOTE_KEY_CH_MIDI_MASK) == w && notes[i].st != 3)
+            {
+                if (pd)
+                    notes[i].pedal_held = 1;
+                else
+                    release_note(&notes[i], o);
+            }
+        return;
+    }
+#endif
+    uint8_t *owed = &off_owed[channel & 31][midi];
+    if (*owed)
+    {
+        (*owed)--;   // この音はもう止めてある (打ち直しで)
+        return;
+    }
     const uint32_t want = NOTE_KEY(channel, 0, midi);
     const bool pedal = channel < SYNTH_CHANNELS && ch_sustain[channel];
+    int oldest = -1;
     for (int i = 0; i < SYNTH_MAX_POLY; i++)
-        if ((note_key[i] & NOTE_KEY_CH_MIDI_MASK) == want && notes[i].st != 3)
-        {
-            // ダンパーペダルが踏まれていれば、ペダルを離すまで打鍵中と同じに鳴らし続ける
-            if (pedal)
-                notes[i].pedal_held = 1;
-            else
-                release_note(&notes[i], o);
-        }
+        if ((note_key[i] & NOTE_KEY_CH_MIDI_MASK) == want && held_unreleased(&notes[i]) &&
+            (oldest < 0 || notes[i].age > notes[oldest].age))
+            oldest = i;
+    if (oldest < 0)
+        return;
+    // ダンパーペダルが踏まれていれば、ペダルを離すまで打鍵中と同じに鳴らし続ける
+    if (pedal)
+        notes[oldest].pedal_held = 1;
+    else
+        release_note(&notes[oldest], o);
 }
 
 void synth_all_off(void)
 {
     memset(note_key, 0, sizeof(note_key));
     memset(note_env, 0, sizeof(note_env));
+    memset(off_owed, 0, sizeof(off_owed));
 }
 
 // ---------------------------------------------------------------- チャンネルの状態 (DS 版で追加)
@@ -473,6 +593,8 @@ void synth_reset_channels(void)
         ch_sustain[c] = 0;
         ch_bend[c] = 65536;
         ch_pan_l[c] = ch_pan_r[c] = GAIN_ONE;
+        ch_itd_us[c] = 0;
+        ch_pan_center[c] = 1;
     }
     mix_gain_l = mix_gain_r = GAIN_ONE;
     kernel_overload = false;   // 曲が変わったら、正確な位置に置く方式をもう一度試す
@@ -491,8 +613,23 @@ static void pan_gains(uint8_t pan, int32_t *gl, int32_t *gr)
 
 void synth_set_pan(uint8_t ch, uint8_t pan)
 {
-    if (ch < SYNTH_CHANNELS)
-        pan_gains(pan, &ch_pan_l[ch], &ch_pan_r[ch]);
+    if (ch >= SYNTH_CHANNELS)
+        return;
+    if (pan > 127)
+        pan = 127;
+    pan_gains(pan, &ch_pan_l[ch], &ch_pan_r[ch]);
+    ch_itd_us[ch] = (int16_t)((64 - (int)pan) * ITD_PAN_US / 64);   // 0 (左) → +500、127 (右) → −492
+    ch_pan_center[ch] = pan == 64;
+}
+
+void synth_set_stereo_itd(bool on)
+{
+    feat_itd = on;
+}
+
+bool synth_stereo_itd(void)
+{
+    return feat_itd;
 }
 
 void synth_set_mix_pan(uint8_t pan)
@@ -534,6 +671,7 @@ void synth_set_pitch_bend(uint8_t ch, int32_t cents)
 
 void synth_channel_off(uint8_t ch, bool immediately)
 {
+    memset(off_owed[ch & 31], 0, sizeof(off_owed[0]));   // このチャンネルの音はすべて止めるので、読み捨ても要らない
     for (int i = 0; i < SYNTH_MAX_POLY; i++)
     {
         if (!note_key[i] || notes[i].channel != ch)
@@ -641,6 +779,14 @@ static void paint(uint32_t now_hop, bool kernel)
         const int32_t gl = ch_pan_l[ch], gr = ch_pan_r[ch];
         const bool centered = (gl == GAIN_ONE && gr == GAIN_ONE);
 
+        // 時間差によるステレオ (DS 版で追加): 倍音の位相のずれの半分 = 倍音の bin 位置 × hk (32 ビットで掛ける)
+        int32_t hk = 0;
+        if (feat_itd)
+        {
+            int32_t tau = ch_itd_us[ch] + (ch_pan_center[ch] ? n->key_itd_us : 0);
+            hk = (tau * ITD_HALF_PER_US_Q16 + (tau >= 0 ? 32768 : -32768)) / 65536;
+        }
+
         // 時間で変わる音色 (DS 版で追加): 打鍵からの経過時間で、早い時点 (harm) と遅い時点 (late) の
         // スペクトルを混ぜる。s = 0 (T_EARLY まで) → 1 (T_LATE) → 2 (その先、減っていく倍音だけ外挿)
         int32_t s = 0;
@@ -712,16 +858,30 @@ static void paint(uint32_t now_hop, bool kernel)
                     q = 0;
                 }
                 uint32_t a2 = ang + krot[q];
-                int ix = (int)(a2 >> (32 - SINTAB_BITS));
-                int32_t ca = (int32_t)(((int64_t)val * sin_tab[(ix + SINTAB / 4) & (SINTAB - 1)]) >> 15);
-                int32_t sb = (int32_t)(((int64_t)val * sin_tab[ix]) >> 15);
-                int32_t aL = ca, bL = sb, aR = ca, bR = sb;
+                int32_t aL, bL, aR, bR;
+                if (hk && bin < ITD_MAX_BIN)
+                {
+                    // 左右で位相をずらす (左 +d、右 −d)
+                    const uint32_t d = pos * (uint32_t)hk;
+                    const int il = (int)((a2 + d) >> (32 - SINTAB_BITS));
+                    const int ir = (int)((a2 - d) >> (32 - SINTAB_BITS));
+                    aL = (int32_t)(((int64_t)val * sin_tab[(il + SINTAB / 4) & (SINTAB - 1)]) >> 15);
+                    bL = (int32_t)(((int64_t)val * sin_tab[il]) >> 15);
+                    aR = (int32_t)(((int64_t)val * sin_tab[(ir + SINTAB / 4) & (SINTAB - 1)]) >> 15);
+                    bR = (int32_t)(((int64_t)val * sin_tab[ir]) >> 15);
+                }
+                else
+                {
+                    int ix = (int)(a2 >> (32 - SINTAB_BITS));
+                    aL = aR = (int32_t)(((int64_t)val * sin_tab[(ix + SINTAB / 4) & (SINTAB - 1)]) >> 15);
+                    bL = bR = (int32_t)(((int64_t)val * sin_tab[ix]) >> 15);
+                }
                 if (!centered)
                 {
-                    aL = (ca * gl) >> 15;
-                    bL = (sb * gl) >> 15;
-                    aR = (ca * gr) >> 15;
-                    bR = (sb * gr) >> 15;
+                    aL = (aL * gl) >> 15;
+                    bL = (bL * gl) >> 15;
+                    aR = (aR * gr) >> 15;
+                    bR = (bR * gr) >> 15;
                 }
                 const int16_t *g4 = ktab[q];
                 for (int t = 0; t < 4; t++)
@@ -738,6 +898,32 @@ static void paint(uint32_t now_hop, bool kernel)
                     pre[mk] += A + D;
                     pim[mk] += C - B;
                 }
+                harms++;
+                continue;
+            }
+
+            if (hk && bin < ITD_MAX_BIN)
+            {
+                // 時間差つき: 左は位相 +d、右は −d の倍音を Z = L + j·R に置く (式は下と同じ)
+                const uint32_t d = pos * (uint32_t)hk;
+                const int il = (int)((ang + d) >> (32 - SINTAB_BITS));
+                const int ir = (int)((ang - d) >> (32 - SINTAB_BITS));
+                int32_t A = (int32_t)(((int64_t)val * sin_tab[(il + SINTAB / 4) & (SINTAB - 1)]) >> 15);
+                int32_t B = (int32_t)(((int64_t)val * sin_tab[il]) >> 15);
+                int32_t C = (int32_t)(((int64_t)val * sin_tab[(ir + SINTAB / 4) & (SINTAB - 1)]) >> 15);
+                int32_t D = (int32_t)(((int64_t)val * sin_tab[ir]) >> 15);
+                if (!centered)
+                {
+                    A = (A * gl) >> 15;
+                    B = (B * gl) >> 15;
+                    C = (C * gr) >> 15;
+                    D = (D * gr) >> 15;
+                }
+                const int m = FFT_N - bin;
+                pre[bin] += A - D;
+                pim[bin] += B + C;
+                pre[m]   += A + D;
+                pim[m]   += C - B;
                 harms++;
                 continue;
             }

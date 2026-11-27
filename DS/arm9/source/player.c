@@ -26,13 +26,25 @@ static int   song_count;
 static char  storage_info[48] = "";
 static int   songlist_entries;   // SongList.txt で見つかった曲の数
 
-static midi_song_t song;
+// 曲は SD から少しずつ読む (midi.c のリング = 「ビン」)。ev_pos / drum_pos はリングの通し番号
+static midi_info_t info;
+static bool     loaded;
 static bool     playing;
 static int      cur_index = -1;
 static uint32_t start_hop;
 static bool     start_pending;
 static uint32_t ev_pos;
 static uint32_t drum_pos;   // ドラムの先読み用の位置 (ev_pos より最大 1 ホップ先)
+static uint32_t render_until;   // 最後に合成したホップの終わり (曲内のサンプル位置)
+#define READ_AHEAD_SMP (2 * STREAM_RATE)   // リングに先に入れておく長さ (ノーツ表示の 1.5 秒先 + 余裕)
+
+// ノーツ表示との受け渡し: 曲を読んだ・シークしたら serial を変え、表示は view_start から読み直す。
+// シークした時点で押されている音 (held) は、表示がその続きを描くのに使う
+static uint32_t song_serial;
+static uint32_t view_start;
+#define MAX_HELD 512
+static midi_held_t held[MAX_HELD];
+static int      held_n;
 static uint8_t  ch_prog[16];
 static bool     seek_pending;   // 次に合成されるホップを曲の seek_hop 番目のホップにする
 static uint32_t seek_hop;
@@ -433,7 +445,8 @@ void player_stop(void)
 bool player_load(int index)
 {
     player_stop();
-    midi_free(&song);
+    loaded = false;
+    midi_close();
     // 前の曲の音色データは、曲を読む前に捨てる (大きい MIDI を読むメモリを空ける)。鳴っている音も止める
     synth_all_off();
     voice_bank_free();
@@ -446,7 +459,8 @@ bool player_load(int index)
 
     cur_index = index;
     cpuStartTiming(0);
-    bool ok = midi_load(&song, songs[index].path);
+    // 流し読みで、テンポ・長さ・使う楽器だけを集める (曲全体は読まない)
+    bool ok = midi_open(songs[index].path, &info);
     if (!ok)
     {
         load_ms = (u32)((u64)cpuEndTiming() * 1000 / BUS_CLOCK);
@@ -456,16 +470,13 @@ bool player_load(int index)
     }
     // この曲で使う楽器 (プログラムチェンジ。ドラムのチャンネルは除く) の音色だけ読む。ピアノ (0) は常に
     {
-        uint8_t used[128] = {0};
+        uint8_t used[128];
+        memcpy(used, info.programs, sizeof(used));
         used[0] = 1;
-        for (uint32_t i = 0; i < song.count; i++)
-        {
-            const midi_event_t *e = &song.ev[i];
-            if ((e->status & 0xF0) == 0xC0 && (e->status & 0x0F) != DRUM_CH)
-                used[e->d1 & 0x7F] = 1;
-        }
         voice_bank_load(used);
     }
+    // 曲の頭の 2 秒ぶんをリングに入れておく
+    midi_fill(READ_AHEAD_SMP);
     load_ms = (u32)((u64)cpuEndTiming() * 1000 / BUS_CLOCK);
     err_buf[0] = 0;
     if (voice_bank_error()[0])
@@ -476,6 +487,11 @@ bool player_load(int index)
     ev_pos = 0;
     drum_pos = 0;
     drum_ons = 0;
+    render_until = 0;
+    held_n = 0;
+    view_start = 0;
+    song_serial++;
+    loaded = true;
     seek_pending = false;
     start_pending = true;   // 最初に合成されるホップを曲頭にする
     playing = true;
@@ -483,16 +499,18 @@ bool player_load(int index)
 }
 
 // 曲の途中から再生する (シークバーのタップ。DS 版で追加)。
-// 鳴っている音を止め、飛び先より前のプログラムチェンジ・コントロールチェンジ・ピッチベンドを順にたどって
-// チャンネルの状態 (音色・音量・パン・ペダル・ベンド) を飛び先の時点にそろえてから、飛び先のホップから鳴らす。
-// 飛び先より前に打鍵されてまだ鳴っているはずの音は鳴らさない (次の打鍵から)。
+// 鳴っている音を止め、ファイルを頭から読み進めて、飛び先より前のプログラムチェンジ・コントロールチェンジ・
+// ピッチベンドを順に反映し、チャンネルの状態 (音色・音量・パン・ペダル・ベンド) を飛び先の時点にそろえてから、
+// 飛び先のホップから鳴らす。飛び先より前に打鍵されてまだ鳴っているはずの音は鳴らさない (次の打鍵から)。
+// その音はノーツ表示には続きを描く (held)。
+// ファイルを頭から読むので、大きな曲ほど時間がかかる (呼ぶ側で stream_mute_begin/end で挟む)。
 bool player_seek(uint32_t pos_ms)
 {
-    if (cur_index < 0 || !song.ev || song.count == 0)
+    if (!loaded || info.events == 0)
         return false;
     uint32_t target = (uint32_t)((uint64_t)pos_ms * STREAM_RATE / 1000);
-    if (target >= song.length_samples)
-        target = song.length_samples ? song.length_samples - 1 : 0;
+    if (target >= info.length_samples)
+        target = info.length_samples ? info.length_samples - 1 : 0;
     const uint32_t k = target / STREAM_HOP;
     target = k * STREAM_HOP;
 
@@ -500,10 +518,17 @@ bool player_seek(uint32_t pos_ms)
     drum_reset();
     memset(ch_prog, 0, sizeof(ch_prog));
     reset_channels();
-    uint32_t i = 0;
-    for (; i < song.count && song.ev[i].sample < target; i++)
+    held_n = 0;
+    midi_rewind();
+    midi_event_t ev;
+    while (midi_read_direct(&ev))
     {
-        const midi_event_t *e = &song.ev[i];
+        if (ev.sample >= target)
+        {
+            midi_unread(&ev);   // 飛び先からの最初のイベント
+            break;
+        }
+        const midi_event_t *e = &ev;
         const uint8_t type = e->status & 0xF0, ch = e->status & 0x0F;
         if (type == 0xC0)
             ch_prog[ch] = e->d1;
@@ -518,9 +543,28 @@ bool player_seek(uint32_t pos_ms)
             ch_state[ch].bend = v;
             synth_set_pitch_bend(ch, v * ch_state[ch].bend_range / 8192);
         }
+        else if (type == 0x90 && e->d2 > 0)
+        {
+            if (held_n < MAX_HELD)
+                held[held_n++] = (midi_held_t){ e->sample, e->d1, ch, { 0, 0 } };
+        }
+        else if (type == 0x80 || type == 0x90)
+        {
+            // 同じチャンネル・同じ音高で一番新しい音を閉じる (ノーツ表示の対応づけと同じ)
+            for (int j = held_n - 1; j >= 0; j--)
+                if (held[j].note == e->d1 && held[j].ch == ch)
+                {
+                    held[j] = held[--held_n];
+                    break;
+                }
+        }
     }
     synth_set_event_offset(0);
-    ev_pos = drum_pos = i;
+    midi_fill(target + READ_AHEAD_SMP);
+    ev_pos = drum_pos = 0;   // 巻き戻したのでリングの通し番号は 0 から
+    view_start = 0;
+    render_until = target;
+    song_serial++;
     seek_hop = k;
     seek_pending = true;
     start_pending = false;
@@ -530,7 +574,26 @@ bool player_seek(uint32_t pos_ms)
 
 uint32_t player_length_ms(void)
 {
-    return (cur_index >= 0 && song.ev) ? (uint32_t)((uint64_t)song.length_samples * 1000 / STREAM_RATE) : 0;
+    return loaded ? (uint32_t)((uint64_t)info.length_samples * 1000 / STREAM_RATE) : 0;
+}
+
+// メインループから毎フレーム: 合成している位置の 2 秒先まで SD から読み足す
+void player_pump(void)
+{
+    if (loaded && playing)
+        midi_fill(render_until + READ_AHEAD_SMP);
+}
+
+uint32_t player_song_serial(void)
+{
+    return song_serial;
+}
+
+uint32_t player_view_start(const midi_held_t **h, int *n)
+{
+    *h = held;
+    *n = held_n;
+    return view_start;
 }
 
 void player_tick(uint32_t hop)
@@ -550,9 +613,13 @@ void player_tick(uint32_t hop)
 
     // このホップ (の終わりまで) に入るイベントを発音させる
     uint32_t until = (hop - start_hop + 1) * STREAM_HOP;
-    while (ev_pos < song.count && song.ev[ev_pos].sample < until)
+    render_until = until;
+    // 次のホップのドラムの先読みまで、リングに入っていることを確かめる (ふつうは player_pump で入っている)
+    midi_fill(until + STREAM_HOP);
+    const midi_event_t *e;
+    while ((e = midi_at(ev_pos)) != NULL && e->sample < until)
     {
-        const midi_event_t *e = &song.ev[ev_pos++];
+        ev_pos++;
         uint8_t type = e->status & 0xF0;
         uint8_t ch = e->status & 0x0F;
         // ホップの中の位置 (曲の頭だけは遅れて来たイベントがあり得るので 0 に)。
@@ -607,9 +674,11 @@ void player_tick(uint32_t hop)
     // (結果は次のホップの合成で使う。鳴る時刻は先読みしないときと同じ)。
     // ドラムのチャンネルの音量 (CC7/11) は、その時点の値を使う (最大 1 ホップ早く反映される)。
     uint32_t drum_until = until + STREAM_HOP;
-    while (drum_pos < song.count && song.ev[drum_pos].sample < drum_until)
+    if (drum_pos < ev_pos)
+        drum_pos = ev_pos;
+    while ((e = midi_at(drum_pos)) != NULL && e->sample < drum_until)
     {
-        const midi_event_t *e = &song.ev[drum_pos++];
+        drum_pos++;
         if (e->status != (0x90 | DRUM_CH) || e->d2 == 0)
             continue;
         drum_ons++;
@@ -623,6 +692,8 @@ void player_tick(uint32_t hop)
                          0);
 #endif
     }
+    // 再生が通り過ぎた所は空けて、次のイベントを読み足せるようにする (ドラムの先読みは ev_pos より先にいる)
+    midi_release(ev_pos);
 }
 
 bool player_is_playing(void)
@@ -632,9 +703,9 @@ bool player_is_playing(void)
 
 bool player_is_finished(uint32_t hop)
 {
-    if (!playing || start_pending || ev_pos < song.count)
+    if (!playing || start_pending || seek_pending || !midi_done() || ev_pos < midi_head())
         return false;
-    uint32_t end_hop = start_hop + song.length_samples / STREAM_HOP + TAIL_HOPS;
+    uint32_t end_hop = start_hop + info.length_samples / STREAM_HOP + TAIL_HOPS;
     return (int32_t)(hop - end_hop) >= 0;
 }
 
@@ -643,14 +714,14 @@ void player_get_status(uint32_t hop, player_status_t *st)
     st->index = cur_index;
     uint32_t elapsed = playing && !start_pending && (int32_t)(hop - start_hop) > 0 ? (hop - start_hop) : 0;
     st->pos_ms = (uint32_t)((uint64_t)elapsed * STREAM_HOP * 1000 / STREAM_RATE);
-    st->len_ms = (uint32_t)((uint64_t)song.length_samples * 1000 / STREAM_RATE);
-    st->events = song.count;
-    st->note_ons = song.note_ons;
-    st->cc_volume = song.cc_volume;
-    st->cc_sustain = song.cc_sustain;
-    st->bends = song.bends;
+    st->len_ms = (uint32_t)((uint64_t)info.length_samples * 1000 / STREAM_RATE);
+    st->events = info.events;
+    st->note_ons = info.note_ons;
+    st->cc_volume = info.cc_volume;
+    st->cc_sustain = info.cc_sustain;
+    st->bends = info.bends;
     st->drum_ons = drum_ons;
-    st->tracks = song.tracks;
+    st->tracks = info.tracks;
     st->load_ms = load_ms;
 }
 
@@ -665,11 +736,4 @@ bool player_song_position(int32_t *pos)
     }
     *pos = (int32_t)(stream_play_position() - start_hop * STREAM_HOP);
     return true;
-}
-
-const midi_note_t *player_notes(uint32_t *count, uint32_t *max_len)
-{
-    *count = song.note_count;
-    *max_len = song.max_note_len;
-    return song.notes;
 }

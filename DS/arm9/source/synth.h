@@ -79,6 +79,15 @@ int32_t synth_agc_gain(void);   // いまの倍率 (4096 = 1 倍)
 // ちょうど狙った 10 ビットの段になる値になっている
 void    synth_set_noise_shaping(bool on);
 bool    synth_noise_shaping(void);
+
+// 時間差によるステレオ (DS 版で追加。既定オン): パン (CC10) に左右の到達時間の差を足し (端で ±0.5ms)、
+// パンが中央のチャンネルのピアノ系は鍵盤の位置で広げる (A0 左〜C8 右、±0.25ms)。新しい音も鳴っている音もすぐ効く
+void    synth_set_stereo_itd(bool on);
+bool    synth_stereo_itd(void);
+
+// 同時発音 (128 枠) が埋まって音を置き換えた回数、そのうち押されている (離鍵前の) 音を止めた回数、
+// 一度も鳴っていない音を置き換えた回数 (デバッグ表示用)
+void    synth_steal_stats(uint32_t *steals, uint32_t *held, uint32_t *lost);
 void synth_get_side_peaks(int32_t *left, int32_t *right);   // 左右それぞれの最大値 (リセットまで)
 // 直近ホップの内訳 (ARM9 サイクル)。wait は足し込む波形 (ドラム) の完了待ち
 void synth_last_profile(uint32_t *paint_cyc, uint32_t *ifft_cyc, uint32_t *wait_cyc, uint32_t *post_cyc);

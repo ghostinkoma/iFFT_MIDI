@@ -206,12 +206,12 @@ static void update_info(void)
         synth_get_features(&fl, &fi);
         // T = 時間で変わる音色 (Y)、I = 非調和性 (X)、P = 正確な位置 (R)、S = 打ち直し (↓)。+ 有効、- 無効
         // F = 位相を共通の時計で (↑)、G = 自動音量 (タッチ上半分)、N = 誤差の繰り越し (タッチ下半分)
-        // V = 鳴っている音の数
-        snprintf(line, sizeof(line), "CPU %lu/%lu%% V%d T%cI%cP%cS%cF%cG%cN%c", (unsigned long)load,
+        // V = 鳴っている音の数、W = 時間差によるステレオ (1 行 30 文字に収めるため CPU の後の空白は省く)
+        snprintf(line, sizeof(line), "CPU%lu/%lu%% V%d T%cI%cP%cS%cF%cG%cN%cW%c", (unsigned long)load,
                  (unsigned long)maxl, synth_active_notes(), fl ? '+' : '-', fi ? '+' : '-',
                  synth_exact_placement() ? (synth_exact_placement_degraded() ? '~' : '+') : '-',
                  synth_restrike() ? '+' : '-', synth_phase_lock() ? '+' : '-', synth_agc() ? '+' : '-',
-                 synth_noise_shaping() ? '+' : '-');
+                 synth_noise_shaping() ? '+' : '-', synth_stereo_itd() ? '+' : '-');
     }
     infoscreen_update_status(line);
 }
@@ -239,7 +239,7 @@ static void print_debug(void)
         print_time(ps.pos_ms);
         printf(" / ");
         print_time(ps.len_ms);
-        printf("  trk %u\n", ps.tracks);
+        printf(" trk%u %lums\n", ps.tracks, (unsigned long)ps.load_ms);   // トラック数と読み込みにかかった時間
         if (player_error()[0])
             printf("\x1b[2K ERR: %.26s\n", player_error());
         else
@@ -286,7 +286,11 @@ static void print_debug(void)
     else
         printf("\x1b[2Kdrum: ARM7 no reply (off)\n");
     printf("(ARM9 cyc/hop)   now     max\n");
-    printf(" event          %8lu\n", (unsigned long)event_cyc_max);
+    // st = 同時発音の枠の置き換え / そのうち押されている音を止めた / 鳴る前に消えた
+    uint32_t steals, held, lost;
+    synth_steal_stats(&steals, &held, &lost);
+    printf("\x1b[2K ev st%lu/%lu/%lu\x1b[13;23H%8lu\n", (unsigned long)steals, (unsigned long)held, (unsigned long)lost,
+           (unsigned long)event_cyc_max);
     printf(" paint  %8lu %8lu\n", (unsigned long)pc, (unsigned long)paint_cyc_max);
     printf(" ifft   %8lu %8lu\n", (unsigned long)ic, (unsigned long)ifft_cyc_max);
     printf(" dwait  %8lu %8lu\n", (unsigned long)wc, (unsigned long)wait_cyc_max);
@@ -361,6 +365,9 @@ int main(int argc, char *argv[])
 #endif
 #ifdef START_NO_NS
     synth_set_noise_shaping(false);
+#endif
+#ifdef START_NO_ITD
+    synth_set_stereo_itd(false);
 #endif
 #ifdef START_PHASE_RANDOM
     synth_set_phase_lock(false);
@@ -462,6 +469,12 @@ int main(int argc, char *argv[])
         notes_view_update(mode == MODE_MIDI);
         draw_cyc = cpuEndTiming() * 2;
 
+        // 曲を SD から読み足す (合成している位置の 2 秒先まで。ノーツ表示もこれを読む)。
+        // SD の読み込みは時間がかかることがあるので、必ずノーツ表示の後に (前に置いていたとき、スクロール位置の
+        // 書き換えが画面の描画中にずれ込み、ノーツの画面がちらついていた)
+        if (mode == MODE_MIDI)
+            player_pump();
+
         scanKeys();
         u16 down = keysDown();
 
@@ -511,17 +524,20 @@ int main(int argc, char *argv[])
                 synth_set_phase_lock(!synth_phase_lock());
             // 下画面をタッチ
             //   曲情報 / カバー画像の画面: シークバー = その位置から再生、それより上 = カバー画像 ⇔ 曲情報
-            //   デバッグ表示 (SELECT): 上半分 = 自動音量、下半分 = 誤差の繰り越し (11 ビット相当) の オン / オフ
+            //   デバッグ表示 (SELECT): 上・中・下の 1/3 = 自動音量 / 誤差の繰り越し (11 ビット相当) / 時間差によるステレオ の オン / オフ
             if (down & KEY_TOUCH)
             {
                 touchPosition tp;
                 touchRead(&tp);
                 if (screens_debug())
                 {
-                    if (tp.py < 96)
+                    // 上から 1/3 ずつ: 自動音量 / 誤差の繰り越し / 時間差によるステレオ
+                    if (tp.py < 64)
                         synth_set_agc(!synth_agc());
-                    else
+                    else if (tp.py < 128)
                         synth_set_noise_shaping(!synth_noise_shaping());
+                    else
+                        synth_set_stereo_itd(!synth_stereo_itd());
                 }
                 else
                 {
@@ -529,8 +545,12 @@ int main(int argc, char *argv[])
                     int hit = infoscreen_hit(tp.px, tp.py, &pm);
                     if (hit == INFO_HIT_SEEK)
                     {
+                        // 飛び先まで曲を頭から読み進めるので、その間は無音にする (大きな曲は時間がかかる)
                         uint32_t len = player_length_ms();
-                        if (player_seek((uint32_t)((uint64_t)len * pm / 1000)))
+                        stream_mute_begin();
+                        bool ok = player_seek((uint32_t)((uint64_t)len * pm / 1000));
+                        stream_mute_end();
+                        if (ok)
                             running = true;
                     }
                     else if (hit == INFO_HIT_PICTURE)
@@ -574,6 +594,16 @@ int main(int argc, char *argv[])
         if (down & KEY_START)
             break;
 
+#ifdef START_SEEK_PCT
+        // 調査用: 起動から 5 秒後に、曲の START_SEEK_PCT % の位置へシークする (シークバーのタップと同じ処理)
+        if (frame == 300 && mode == MODE_MIDI)
+        {
+            stream_mute_begin();
+            if (player_seek((uint32_t)((uint64_t)player_length_ms() * START_SEEK_PCT / 100)))
+                running = true;
+            stream_mute_end();
+        }
+#endif
         // カバー画像を少しずつ展開し、できたら下画面に出す
         if (cover_step() && mode == MODE_MIDI)
         {

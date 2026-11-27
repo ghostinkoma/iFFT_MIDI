@@ -20,9 +20,11 @@ It plays standard MIDI files (SMF) from the SD card on a plain DS, with no extra
 | Method | iFFT additive synthesis (2048-point complex iFFT, hop 1024, Hann window with 50% overlap-add), plus PCM drums |
 | Polyphony | Melody **128 notes** (up to 64 harmonics per note) + drums **48 voices** (software mixer on the ARM7) |
 | Output | Stereo, 32728 Hz. The DS's 10-bit output is raised to the equivalent of 11–13 bits by carrying the rounding error forward (noise shaping) |
+| Stereo | CC10 pan as level difference + interaural time difference (±0.5 ms at the extremes). Pianos without a pan setting are spread by keyboard position (best on headphones) |
 | Voices | All 128 GM programs. Every program has its own harmonic data for each semitone (8849 voices in total), extracted from a SoundFont (GeneralUser GS) |
 | Drums | GM standard kit, 61 sounds (notes 27–87) |
 | MIDI | SMF format 0 / 1, 16 channels (channel 10 is drums), up to 64 tracks, up to 128 songs |
+| Song size | Songs are played while being read from the SD card a little at a time, so there is practically no size limit (the black MIDI Grains of Sand, 200,000 notes, plays). Memory use is about 0.6 MB for any song |
 | Supported messages | Note on / off, program change, pitch bend (range changeable with RPN 0), CC7 / CC11 / CC10 / CC64 / CC120 / CC121 / CC123 |
 | Timing | Drums are sample-accurate. Melody notes can start and be released in the middle of a hop (31.3 ms) |
 | Automatic gain | Yes (×1/8 to ×6, with look-ahead) |
@@ -123,14 +125,14 @@ Songs listed in `SongList.txt` come first, in the listed order, followed by the 
 | Tap above the seek bar | Switch between the cover image and the song information (when there is an image) |
 | Y (A) / X (S) / R (W) / ↓ / ↑ | For listening comparisons: toggle time-varying timbre (T) / piano inharmonicity (I) / exact harmonic placement (P) / re-strike (S) / phase from a common clock (F) |
 | SELECT (Backspace) | Bottom screen: song information ⇔ debug view |
-| Tap the upper / lower half of the bottom screen in the debug view | Toggle automatic gain (G) / noise shaping (N) |
+| Tap the top / middle / bottom third of the bottom screen in the debug view | Toggle automatic gain (G) / noise shaping (N) / time-difference stereo (W) |
 | L (Q) | Switch to DEMO mode |
 | B (Z) | Reset the peak-load display |
 | START (Enter) | Quit |
 
 **DEMO mode**: A start/stop, Y / R change voice, X stack more chords (polyphony test, up to 112 notes), L back to MIDI mode.
 
-On the bottom line of the bottom screen, `CPU 34/47%` is the ARM9 load (current / peak) and `V12` is the number of sounding notes. `Underrun n` appears if synthesis failed to keep up, with the number of times.
+On the bottom line of the bottom screen, `CPU34/47%` is the ARM9 load (current / peak), `V12` is the number of sounding notes, and `T+I+…W+` after it shows which features are on (+) or off (-). `Underrun n` appears if synthesis failed to keep up, with the number of times.
 
 ---
 

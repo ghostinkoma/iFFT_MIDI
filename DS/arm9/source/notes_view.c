@@ -4,9 +4,15 @@
 //   1 ライン = 1.5 秒 / PLAY_Y ライン (約 8.8ms)。時刻 t のライン番号 R(t) = t × PLAY_Y / 36000。
 //   画面の y 行目に見えるのは R = R(今) + (PLAY_Y - y) のライン (上ほど未来)。
 //   ライン R はビットマップの (-R) mod 256 行目に描き、スクロール量で今の位置に合わせる。
+//
+// 音符の出どころ (2026-11-27 変更): 曲を SD から少しずつ読むようにしたので、曲全体の音符の一覧はない。
+// 再生と同じリング (midi.c の「ビン」) を自分の通し番号で読み、ノートオンで「押されている音」に足し、
+// ノートオフで終わりを決める。新しいラインを描くときに、そのラインの時刻までのイベントを読み進める。
+// まだ SD から読めていない時刻のラインは描かずに待つ。
 #include <nds.h>
 #include <string.h>
 
+#include "midi.h"
 #include "notes_view.h"
 #include "player.h"
 #include "screens.h"
@@ -26,6 +32,8 @@
 #define AHEAD         4                                 // 画面の上の外側に先に描いておくライン数
 #define MAX_ACTIVE    512                               // 1 ラインに重なって描ける音の数
 #define MIN_ROWS      2                                 // 棒の最低の高さ (元と同じ 2px)
+#define MIN_SMP       ((uint32_t)(MIN_ROWS * WINDOW_SMP / PLAY_Y))
+#define OPEN_END      0xFFFFFFFFu                       // まだノートオフが来ていない
 
 #define COL(r, g, b) (RGB15(r, g, b) | BIT(15))
 #define C_BG     COL(1, 1, 3)
@@ -49,14 +57,20 @@ static bool    key_black[128];
 static int     x0, keys_w;   // 鍵盤の左端と全体の幅
 
 // ---- ノーツの絵の状態 ----
+typedef struct
+{
+    uint32_t start, end;   // サンプル位置 (end = OPEN_END はまだ押されている)
+    uint8_t  note, ch;
+} act_t;
+
 static uint16_t *roll;
 static int32_t  filled_to;        // ここまで (ライン番号) 描いた
 static int32_t  last_row_now;
-static const midi_note_t *cur_notes;
-static uint32_t cur_count;
-static uint32_t next_note;        // まだ「描く候補」に入れていない最初の音符
-static uint32_t active_idx[MAX_ACTIVE];   // 描く候補の音符 (cur_notes の番号)
-static int      n_active;
+static bool     have_song;        // 曲の音符を描いている (false = DEMO など)
+static uint32_t cur_serial;       // 描いている曲・シークの番号 (player_song_serial)
+static uint32_t view_cur;         // 次に読むリングの通し番号
+static act_t    act[MAX_ACTIVE];  // 押されている音 (描く候補)
+static int      n_act;
 static bool     roll_blank;       // 何も描いていない状態 (DEMO 等)
 
 // ---- 鍵盤の状態 ----
@@ -167,72 +181,98 @@ static void clear_row(uint16_t *row)
         row[key_x[m]] = C_GUIDE;
 }
 
-static uint32_t note_end_eff(const midi_note_t *n)
+// 棒を描く終わりの時刻 (短すぎる音も MIN_ROWS ライン分は描く)
+static uint32_t act_end_eff(const act_t *a)
 {
-    uint32_t min_end = n->start + (uint32_t)(MIN_ROWS * WINDOW_SMP / PLAY_Y);
-    return n->end > min_end ? n->end : min_end;
+    if (a->end == OPEN_END)
+        return OPEN_END;
+    uint32_t min_end = a->start + MIN_SMP;
+    return a->end > min_end ? a->end : min_end;
 }
 
-// 時刻 t 以降の描画のために、描く候補を作り直す (曲が変わった・巻き戻ったとき)
+// リングのイベントを、sample < t1 のものまで読み進めて「押されている音」を更新する。
+// まだ SD から読めていない (t1 までそろっていない) なら false
+static bool consume_until(int32_t t1)
+{
+    const uint32_t ready = midi_ready_sample();
+    if (t1 > 0 && (uint32_t)t1 > ready)
+        return false;
+    const midi_event_t *e;
+    while ((e = midi_at(view_cur)) != NULL && (int32_t)e->sample < t1)
+    {
+        view_cur++;
+        const uint8_t type = e->status & 0xF0, ch = e->status & 0x0F;
+        if (type == 0x90 && e->d2 > 0)
+        {
+            // ドラム (10ch) と 88 鍵の外は描かない
+            if (ch != 9 && e->d1 >= NOTE_LO && e->d1 <= NOTE_HI && n_act < MAX_ACTIVE)
+                act[n_act++] = (act_t){ e->sample, OPEN_END, e->d1, ch };
+        }
+        else if (type == 0x80 || type == 0x90)
+        {
+            // 同じチャンネル・同じ音高で、まだ閉じていない一番新しい音を閉じる (以前の音符リストと同じ対応づけ)
+            int best = -1;
+            for (int i = 0; i < n_act; i++)
+                if (act[i].end == OPEN_END && act[i].note == e->d1 && act[i].ch == ch &&
+                    (best < 0 || act[i].start >= act[best].start))
+                    best = i;
+            if (best >= 0)
+                act[best].end = e->sample;
+        }
+    }
+    return true;
+}
+
+// 終わった音 (棒の終わりが t0 以前) を候補から外す
+static void prune(int32_t t0)
+{
+    for (int i = 0; i < n_act;)
+    {
+        if ((int32_t)act_end_eff(&act[i]) <= t0 && act[i].end != OPEN_END)
+            act[i] = act[--n_act];
+        else
+            i++;
+    }
+}
+
+// 曲が変わった・シークした: 描く候補を作り直す
 static void roll_reset(int32_t r_from)
 {
-    uint32_t max_len;
-    cur_notes = player_notes(&cur_count, &max_len);
-    n_active = 0;
-    int32_t t = time_of(r_from);
-    // 開始が t - 最長の音 より前の音符は、t には鳴り終わっている
-    uint32_t lo = 0, hi = cur_count;
-    int32_t from = t - (int32_t)max_len - (int32_t)(MIN_ROWS * WINDOW_SMP / PLAY_Y);
-    while (lo < hi)
-    {
-        uint32_t mid = (lo + hi) / 2;
-        if ((int32_t)cur_notes[mid].start < from)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    next_note = lo;
+    const midi_held_t *h;
+    int nh;
+    view_cur = player_view_start(&h, &nh);
+    n_act = 0;
+    for (int i = 0; i < nh && n_act < MAX_ACTIVE; i++)
+        if (h[i].ch != 9 && h[i].note >= NOTE_LO && h[i].note <= NOTE_HI)
+            act[n_act++] = (act_t){ h[i].start, OPEN_END, h[i].note, h[i].ch };
+    cur_serial = player_song_serial();
+    have_song = true;
     filled_to = r_from - 1;
 }
 
-// ライン r を描く (r は filled_to + 1 から順番に)
-static void draw_row(int32_t r)
+// ライン r を描く (r は filled_to + 1 から順番に)。まだ読めていなければ描かずに false
+static bool draw_row(int32_t r)
 {
     int32_t t0 = time_of(r), t1 = time_of(r + 1);
+    if (!consume_until(t1))
+        return false;
     uint16_t *row = bitmap_row(r);
     clear_row(row);
+    prune(t0);
 
-    // このラインまでに始まる音を候補に入れる
-    while (next_note < cur_count && (int32_t)cur_notes[next_note].start < t1)
-    {
-        const midi_note_t *n = &cur_notes[next_note];
-        if (n->ch != 9 && n->note >= NOTE_LO && n->note <= NOTE_HI &&
-            (int32_t)note_end_eff(n) > t0 && n_active < MAX_ACTIVE)
-            active_idx[n_active++] = next_note;
-        next_note++;
-    }
-
-    // 白鍵の音 → 黒鍵の音 の順に描き、終わった音は候補から外す
+    // 白鍵の音 → 黒鍵の音 の順に描く
     for (int pass = 0; pass < 2; pass++)
-    {
-        for (int i = 0; i < n_active;)
+        for (int i = 0; i < n_act; i++)
         {
-            const midi_note_t *n = &cur_notes[active_idx[i]];
-            if ((int32_t)note_end_eff(n) <= t0)
-            {
-                active_idx[i] = active_idx[--n_active];
+            const act_t *a = &act[i];
+            if ((int32_t)a->start >= t1 || key_black[a->note] != (pass == 1))
                 continue;
-            }
-            if (key_black[n->note] == (pass == 1))
-            {
-                uint16_t c = ch_color[n->ch];
-                for (int x = 0; x < key_w[n->note]; x++)
-                    row[key_x[n->note] + x] = c;
-            }
-            i++;
+            uint16_t c = ch_color[a->ch];
+            for (int x = 0; x < key_w[a->note]; x++)
+                row[key_x[a->note] + x] = c;
         }
-    }
     filled_to = r;
+    return true;
 }
 
 static void roll_blank_all(void)
@@ -277,7 +317,7 @@ void notes_view_init(void)
     keys = screens_keys_bitmap();
     roll_blank_all();
     keys_init();
-    cur_notes = NULL;
+    have_song = false;
     last_row_now = 0;
     screens_roll_scroll(-PLAY_Y);
 }
@@ -293,7 +333,7 @@ void notes_view_update(bool show_roll)
         if (!show_roll && !roll_blank)
         {
             roll_blank_all();
-            cur_notes = NULL;
+            have_song = false;
         }
         return;
     }
@@ -301,22 +341,39 @@ void notes_view_update(bool show_roll)
         now = 0;
 
     int32_t rnow = row_of(now);
-    uint32_t count, max_len;
-    const midi_note_t *notes = player_notes(&count, &max_len);
 
-    // 曲が変わった・巻き戻った・大きく飛んだときは描き直し
-    if (notes != cur_notes || count != cur_count || rnow < last_row_now ||
-        rnow - filled_to > PLAY_Y + AHEAD)
+    // 曲が変わった・シークしたときは描き直し
+    if (!have_song || player_song_serial() != cur_serial)
     {
         roll_reset(rnow - 1);
         roll_blank = false;
     }
+    // 読む位置がリングから押し出された (表示が長く止まっていた): 押されている音は分からないので空から
+    if (view_cur < midi_tail())
+    {
+        view_cur = midi_tail();
+        n_act = 0;
+    }
+    // 大きく飛んだ (読み込みで止まっていた等): 見えない所は描かずに読み進める
+    if (rnow - filled_to > PLAY_Y + AHEAD)
+    {
+        int32_t t = time_of(rnow - 1);
+        if (consume_until(t))
+        {
+            prune(t);
+            filled_to = rnow - 2;
+        }
+    }
     last_row_now = rnow;
 
-    // 画面の上端 (rnow + PLAY_Y) より AHEAD ライン先まで描く
+    // 画面の上端 (rnow + PLAY_Y) より AHEAD ライン先まで描く (まだ読めていないラインは次のフレームに)
     int32_t target = rnow + PLAY_Y + AHEAD;
-    while (filled_to < target)
-        draw_row(filled_to + 1);
+    while (filled_to < target && draw_row(filled_to + 1))
+        ;
+    // まだ読めていないラインは、前の周回 (256 ライン前) の古い絵が見えないよう、ひとまず空にしておく
+    // (読めたら draw_row が描き直す)
+    for (int32_t r = filled_to + 1; r <= target; r++)
+        clear_row(bitmap_row(r));
 
     // 画面の PLAY_Y 行目にライン rnow (ビットマップの -rnow 行目) が来るようにスクロール
     screens_roll_scroll(-rnow - PLAY_Y);

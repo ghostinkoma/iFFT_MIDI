@@ -10,7 +10,9 @@
 #include "midi.h"
 #include "stream.h"   // STREAM_RATE
 
-#define MIDI_MAX_TRACKS 64   // 元は 24。RAM に余裕があるので広げた
+#define MIDI_MAX_TRACKS  64          // 元は 24
+#define TRACK_BUF_TOTAL  (64 * 1024) // トラックごとの読み口の合計 (トラック数で分ける)
+#define TRACK_BUF_MIN    256
 
 static const char *err_msg = "";
 
@@ -19,27 +21,86 @@ const char *midi_error(void)
     return err_msg;
 }
 
-// ---- ロード中だけ使う中間イベント ----
-//   tick と出現順 (seq) で並べ替える。data は status|d1<<8|d2<<16、テンポは 0xFF|us<<8
+// ---------------------------------------------------------------- トラックの読み口
 typedef struct
 {
+    uint32_t start, end;   // ファイル内のチャンクの範囲 (データ部)
+    uint32_t pos;          // 次にバッファへ読むファイル位置
+    uint8_t *buf;
+    uint32_t bsize, bpos, blen;
     uint32_t tick;
-    uint32_t seq;
-    uint32_t data;
-} raw_event_t;
+    uint8_t  running;
+    bool     done;
+    // 次のイベント (先読み済み)。data = status | d1<<8 | d2<<16、テンポは 0xFF | us<<8
+    uint32_t ntick, ndata;
+} trk_t;
 
-typedef struct
+static FILE    *file;
+static trk_t    trk[MIDI_MAX_TRACKS];
+static int      ntrk;
+static uint8_t *trk_block;
+static uint16_t tpb;
+
+static void trk_reset(trk_t *t)
 {
-    const uint8_t *p;
-    const uint8_t *end;
-} reader_t;
+    t->pos = t->start;
+    t->bpos = t->blen = 0;
+    t->tick = 0;
+    t->running = 0;
+    t->done = false;
+}
 
-static uint32_t rd_varlen(reader_t *r)
+// 1 バイト読む (チャンクの終わりなら -1)
+static int trk_byte(trk_t *t)
+{
+    if (t->bpos >= t->blen)
+    {
+        if (t->pos >= t->end)
+            return -1;
+        uint32_t n = t->end - t->pos;
+        if (n > t->bsize)
+            n = t->bsize;
+        if (fseek(file, (long)t->pos, SEEK_SET) != 0)
+            return -1;
+        size_t got = fread(t->buf, 1, n, file);
+        if (got == 0)
+        {
+            t->pos = t->end;   // 読めない: このトラックは終わり
+            return -1;
+        }
+        t->pos += (uint32_t)got;
+        t->blen = (uint32_t)got;
+        t->bpos = 0;
+    }
+    return t->buf[t->bpos++];
+}
+
+static void trk_skip(trk_t *t, uint32_t n)
+{
+    uint32_t inbuf = t->blen - t->bpos;
+    if (n <= inbuf)
+    {
+        t->bpos += n;
+        return;
+    }
+    n -= inbuf;
+    t->bpos = t->blen;
+    t->pos = (t->end - t->pos > n) ? t->pos + n : t->end;
+}
+
+static bool trk_at_end(const trk_t *t)
+{
+    return t->bpos >= t->blen && t->pos >= t->end;
+}
+
+static uint32_t trk_varlen(trk_t *t)
 {
     uint32_t v = 0;
-    for (int i = 0; i < 4 && r->p < r->end; i++)
+    for (int i = 0; i < 4; i++)
     {
-        uint8_t c = *r->p++;
+        int c = trk_byte(t);
+        if (c < 0)
+            break;
         v = (v << 7) | (c & 0x7F);
         if (!(c & 0x80))
             break;
@@ -47,333 +108,445 @@ static uint32_t rd_varlen(reader_t *r)
     return v;
 }
 
-static uint32_t be32(const uint8_t *p)
+// 次に残すイベント (チャンネルメッセージ 8/9/B/C/E と FF 51 テンポ) を ntick / ndata に。なければ done
+static void trk_next(trk_t *t)
 {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
-static uint16_t be16(const uint8_t *p)
-{
-    return (uint16_t)((p[0] << 8) | p[1]);
-}
-
-// 1 トラックを走査し、残すイベントを out に書く (out == NULL なら数えるだけ)
-static uint32_t scan_track(const uint8_t *data, uint32_t len, raw_event_t *out, uint32_t *seq)
-{
-    reader_t r = { data, data + len };
-    uint32_t tick = 0, n = 0;
-    uint8_t running = 0;
-
-    while (r.p < r.end)
+    while (!t->done)
     {
-        tick += rd_varlen(&r);
-        if (r.p >= r.end)
+        if (trk_at_end(t))
+            break;
+        t->tick += trk_varlen(t);
+        if (trk_at_end(t))
+            break;
+        int b = trk_byte(t);
+        if (b < 0)
             break;
         uint8_t status;
-        if (*r.p & 0x80)
+        int first = -1;   // ランニングステータスのときに読んでしまった 1 個目のデータバイト
+        if (b & 0x80)
         {
-            status = *r.p++;
+            status = (uint8_t)b;
             if (status < 0xF0)
-                running = status;   // ランニングステータスはチャンネルメッセージのみ
+                t->running = status;   // ランニングステータスはチャンネルメッセージのみ
         }
         else
         {
-            status = running;
+            status = t->running;
             if (!status)
-                break;              // 壊れたデータ
+                break;                 // 壊れたデータ
+            first = b;
         }
 
         if (status == 0xFF)
         {
-            if (r.p >= r.end)
+            int type = trk_byte(t);
+            if (type < 0)
                 break;
-            uint8_t type = *r.p++;
-            uint32_t mlen = rd_varlen(&r);
+            uint32_t mlen = trk_varlen(t);
             if (type == 0x2F)
-                break;              // End of Track
-            if (type == 0x51 && mlen == 3 && r.p + 3 <= r.end)
+                break;                 // End of Track
+            if (type == 0x51 && mlen == 3)
             {
-                uint32_t us = ((uint32_t)r.p[0] << 16) | ((uint32_t)r.p[1] << 8) | r.p[2];
-                if (out)
-                    out[n] = (raw_event_t){ tick, (*seq)++, 0xFFu | (us << 8) };
-                n++;
+                int a = trk_byte(t), c = trk_byte(t), d = trk_byte(t);
+                if (d < 0)
+                    break;
+                uint32_t us = ((uint32_t)a << 16) | ((uint32_t)c << 8) | (uint32_t)d;
+                t->ntick = t->tick;
+                t->ndata = 0xFFu | (us << 8);
+                return;
             }
-            r.p += mlen;
+            trk_skip(t, mlen);
         }
         else if (status == 0xF0 || status == 0xF7)
         {
-            uint32_t slen = rd_varlen(&r);
-            r.p += slen;
+            trk_skip(t, trk_varlen(t));
         }
         else if (status >= 0x80 && status < 0xF0)
         {
             uint8_t type = status & 0xF0;
-            uint8_t d1 = 0, d2 = 0;
-            if (type == 0xC0 || type == 0xD0)
+            int d1, d2 = 0;
+            d1 = first >= 0 ? first : trk_byte(t);
+            if (d1 < 0)
+                break;
+            if (type != 0xC0 && type != 0xD0)
             {
-                if (r.p >= r.end) break;
-                d1 = *r.p++;
-            }
-            else
-            {
-                if (r.p + 2 > r.end) break;
-                d1 = r.p[0];
-                d2 = r.p[1];
-                r.p += 2;
+                d2 = trk_byte(t);
+                if (d2 < 0)
+                    break;
             }
             // 元は Note On/Off と Program Change のみ。DS 版はコントロールチェンジとピッチベンドも残す
             if (type == 0x80 || type == 0x90 || type == 0xC0 || type == 0xB0 || type == 0xE0)
             {
-                if (out)
-                    out[n] = (raw_event_t){ tick, (*seq)++,
-                                            status | ((uint32_t)d1 << 8) | ((uint32_t)d2 << 16) };
-                n++;
+                t->ntick = t->tick;
+                t->ndata = status | ((uint32_t)(d1 & 0xFF) << 8) | ((uint32_t)(d2 & 0xFF) << 16);
+                return;
             }
         }
         else
         {
-            break;                  // SMF に現れないはずのバイト
+            break;                     // SMF に現れないはずのバイト
         }
     }
-    return n;
+    t->done = true;
 }
 
-static int cmp_raw(const void *a, const void *b)
+// ---------------------------------------------------------------- テンポの表
+typedef struct
 {
-    const raw_event_t *x = a, *y = b;
+    uint32_t tick;
+    uint32_t us;    // この tick からのテンポ
+    uint64_t acc;   // この tick までの Σ Δtick × テンポ
+} tempo_t;
+
+typedef struct
+{
+    uint32_t tick, seq, us;
+} tempo_raw_t;
+
+static tempo_t *tempo_map;
+static uint32_t tempo_n;
+static uint32_t tempo_j;   // いまの区間 (逐次読みの時刻は増えるだけなので前から進める)
+
+static int cmp_tempo(const void *a, const void *b)
+{
+    const tempo_raw_t *x = a, *y = b;
     if (x->tick != y->tick)
         return x->tick < y->tick ? -1 : 1;
     return x->seq < y->seq ? -1 : (x->seq > y->seq);
 }
 
-// ノーツ表示用の音符リストを作る。
-// Note Off は「同じチャンネル・同じ音高でまだ閉じていない、一番新しい音」に対応させる (元の player と同じ)。
-// 閉じないまま曲が終わった音は曲の終わりまで。
-static bool build_notes(midi_song_t *song)
+static uint32_t tick_to_sample(uint32_t tick)
 {
-    midi_note_t *notes = malloc(sizeof(midi_note_t) * (song->note_ons ? song->note_ons : 1));
-    if (!notes)
-        return false;
+    while (tempo_j + 1 < tempo_n && tempo_map[tempo_j + 1].tick <= tick)
+        tempo_j++;
+    while (tempo_j > 0 && tempo_map[tempo_j].tick > tick)
+        tempo_j--;
+    const tempo_t *s = &tempo_map[tempo_j];
+    uint64_t acc = s->acc + (uint64_t)(tick - s->tick) * s->us;
+    return (uint32_t)(acc * STREAM_RATE / ((uint64_t)tpb * 1000000ull));
+}
 
-    // open[ch][note] = 閉じていない音のスタックの先頭 (-1 = なし)。next[] で前の音につなぐ
-    static int32_t open_top[16][128];
-    int32_t *prev = malloc(sizeof(int32_t) * (song->note_ons ? song->note_ons : 1));
-    if (!prev)
-    {
-        free(notes);
-        return false;
-    }
-    memset(open_top, 0xFF, sizeof(open_top));
+// ---------------------------------------------------------------- リング (ビン)
+static midi_event_t *ring;
+static uint32_t ring_cap;          // 2 のべき乗
+static uint32_t head, tail;        // 通し番号: [tail, head) がリングにある
+static bool     have_unread;
+static midi_event_t unread_ev;
+static bool     merge_done;
+static uint32_t last_sample;       // 最後にリングへ入れたイベントの sample
 
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < song->count; i++)
+// 全トラックを時刻順に混ぜて、次の (テンポ以外の) イベントを取る
+static bool merge_next(midi_event_t *e)
+{
+    for (;;)
     {
-        const midi_event_t *e = &song->ev[i];
-        uint8_t type = e->status & 0xF0, ch = e->status & 0x0F;
-        if (type == 0x90 && e->d2 > 0)
-        {
-            if (n >= song->note_ons)
-                break;
-            notes[n] = (midi_note_t){ e->sample, song->length_samples, e->d1, ch, e->d2, 0 };
-            prev[n] = open_top[ch][e->d1];
-            open_top[ch][e->d1] = (int32_t)n;
-            n++;
-        }
-        else if (type == 0x80 || type == 0x90)
-        {
-            int32_t top = open_top[ch][e->d1];
-            if (top >= 0)
+        int best = -1;
+        uint32_t bt = 0;
+        for (int i = 0; i < ntrk; i++)
+            if (!trk[i].done && (best < 0 || trk[i].ntick < bt))
             {
-                notes[top].end = e->sample;
-                open_top[ch][e->d1] = prev[top];
+                best = i;
+                bt = trk[i].ntick;
             }
-        }
+        if (best < 0)
+            return false;
+        trk_t *t = &trk[best];
+        uint32_t d = t->ndata, tick = t->ntick;
+        trk_next(t);
+        if ((d & 0xFF) == 0xFF)
+            continue;   // テンポはテンポの表で反映済み
+        e->sample = tick_to_sample(tick);
+        e->status = d & 0xFF;
+        e->d1 = (d >> 8) & 0x7F;
+        e->d2 = (d >> 16) & 0x7F;
+        e->pad = 0;
+        return true;
     }
-    free(prev);
+}
 
-    uint32_t max_len = 0;
-    for (uint32_t i = 0; i < n; i++)
+bool midi_read_direct(midi_event_t *e)
+{
+    if (have_unread)
     {
-        if (notes[i].end < notes[i].start)
-            notes[i].end = notes[i].start;
-        uint32_t len = notes[i].end - notes[i].start;
-        if (len > max_len)
-            max_len = len;
+        *e = unread_ev;
+        have_unread = false;
+        return true;
     }
-    song->notes = notes;
-    song->note_count = n;
-    song->max_note_len = max_len;
+    return merge_next(e);
+}
+
+void midi_unread(const midi_event_t *e)
+{
+    unread_ev = *e;
+    have_unread = true;
+}
+
+void midi_fill(uint32_t until_sample)
+{
+    if (!ring)
+        return;
+    while (!merge_done && head - tail < ring_cap && (head == 0 || last_sample < until_sample))
+    {
+        midi_event_t e;
+        if (!midi_read_direct(&e))
+        {
+            merge_done = true;
+            break;
+        }
+        ring[head & (ring_cap - 1)] = e;
+        head++;
+        last_sample = e.sample;
+    }
+}
+
+uint32_t midi_head(void)
+{
+    return head;
+}
+
+uint32_t midi_tail(void)
+{
+    return tail;
+}
+
+const midi_event_t *midi_at(uint32_t idx)
+{
+    if (!ring || idx >= head || idx < tail)
+        return NULL;
+    return &ring[idx & (ring_cap - 1)];
+}
+
+void midi_release(uint32_t idx)
+{
+    if (idx > head)
+        idx = head;
+    if (idx > tail)
+        tail = idx;
+}
+
+bool midi_done(void)
+{
+    return merge_done;
+}
+
+uint32_t midi_ready_sample(void)
+{
+    if (merge_done)
+        return UINT32_MAX;
+    return head ? last_sample : 0;
+}
+
+uint32_t midi_ring_capacity(void)
+{
+    return ring_cap;
+}
+
+bool midi_rewind(void)
+{
+    if (!file)
+        return false;
+    for (int i = 0; i < ntrk; i++)
+    {
+        trk_reset(&trk[i]);
+        trk_next(&trk[i]);
+    }
+    tempo_j = 0;
+    head = tail = 0;
+    have_unread = false;
+    merge_done = false;
+    last_sample = 0;
     return true;
 }
 
-bool midi_load(midi_song_t *song, const char *path)
+// ---------------------------------------------------------------- 開く・閉じる
+void midi_close(void)
 {
-    memset(song, 0, sizeof(*song));
+    if (file)
+        fclose(file);
+    file = NULL;
+    free(trk_block);
+    trk_block = NULL;
+    free(tempo_map);
+    tempo_map = NULL;
+    tempo_n = 0;
+    free(ring);
+    ring = NULL;
+    ring_cap = 0;
+    ntrk = 0;
+    head = tail = 0;
+    merge_done = true;
+}
 
-    FILE *f = fopen(path, "rb");
-    if (!f)
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static bool fail(const char *msg)
+{
+    err_msg = msg;
+    midi_close();
+    return false;
+}
+
+bool midi_open(const char *path, midi_info_t *info)
+{
+    midi_close();
+    memset(info, 0, sizeof(*info));
+
+    file = fopen(path, "rb");
+    if (!file)
     {
         err_msg = "cannot open";
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
     if (size < 14)
-    {
-        fclose(f);
-        err_msg = "too small";
-        return false;
-    }
-    uint8_t *buf = malloc(size);
-    if (!buf)
-    {
-        fclose(f);
-        err_msg = "out of memory (file)";
-        return false;
-    }
-    size_t got = fread(buf, 1, size, f);
-    fclose(f);
-    if ((long)got != size)
-    {
-        free(buf);
-        err_msg = "read error";
-        return false;
-    }
-    song->file_size = size;
+        return fail("too small");
+    info->file_size = (uint32_t)size;
 
     // ---- ヘッダ ----
-    if (memcmp(buf, "MThd", 4) != 0)
-    {
-        free(buf);
-        err_msg = "not a MIDI file";
-        return false;
-    }
-    uint32_t hlen = be32(buf + 4);
-    uint16_t ntrk = be16(buf + 10);
-    uint16_t tpb = be16(buf + 12);
+    uint8_t h[14];
+    if (fread(h, 1, 14, file) != 14 || memcmp(h, "MThd", 4) != 0)
+        return fail("not a MIDI file");
+    uint32_t hlen = be32(h + 4);
+    uint16_t ntrk_hdr = (uint16_t)((h[10] << 8) | h[11]);
+    tpb = (uint16_t)((h[12] << 8) | h[13]);
     if (tpb & 0x8000)
-    {
-        free(buf);
-        err_msg = "SMPTE time not supported";
-        return false;
-    }
+        return fail("SMPTE time not supported");
     if (tpb == 0)
         tpb = 96;
-    if (ntrk > MIDI_MAX_TRACKS)
-        ntrk = MIDI_MAX_TRACKS;
+    if (ntrk_hdr > MIDI_MAX_TRACKS)
+        ntrk_hdr = MIDI_MAX_TRACKS;
 
     // ---- トラックの位置を調べる ----
-    const uint8_t *trk_data[MIDI_MAX_TRACKS];
-    uint32_t trk_len[MIDI_MAX_TRACKS];
-    int tracks = 0;
-    long pos = 8 + hlen;
-    while (tracks < ntrk && pos + 8 <= size)
+    ntrk = 0;
+    long pos = 8 + (long)hlen;
+    while (ntrk < ntrk_hdr && pos + 8 <= size)
     {
-        uint32_t clen = be32(buf + pos + 4);
+        uint8_t ch[8];
+        if (fseek(file, pos, SEEK_SET) != 0 || fread(ch, 1, 8, file) != 8)
+            break;
+        uint32_t clen = be32(ch + 4);
         if (pos + 8 + (long)clen > size)
-            clen = size - pos - 8;   // 末尾が欠けているファイルも読めるだけ読む
-        if (memcmp(buf + pos, "MTrk", 4) == 0)
+            clen = (uint32_t)(size - pos - 8);   // 末尾が欠けているファイルも読めるだけ読む
+        if (memcmp(ch, "MTrk", 4) == 0)
         {
-            trk_data[tracks] = buf + pos + 8;
-            trk_len[tracks] = clen;
-            tracks++;
+            trk[ntrk].start = (uint32_t)pos + 8;
+            trk[ntrk].end = (uint32_t)pos + 8 + clen;
+            ntrk++;
         }
-        pos += 8 + clen;
+        pos += 8 + (long)clen;
     }
+    info->tracks = (uint16_t)ntrk;
+    info->tpb = tpb;
 
-    // ---- 1 回目: 数える / 2 回目: 書く ----
-    uint32_t total = 0, seq = 0;
-    for (int t = 0; t < tracks; t++)
-        total += scan_track(trk_data[t], trk_len[t], NULL, &seq);
+    // ---- 読み口のバッファ (流し読みでは 1 トラックずつ全部を使い、再生ではトラック数で分ける) ----
+    trk_block = malloc(TRACK_BUF_TOTAL);
+    if (!trk_block)
+        return fail("out of memory (track buffers)");
 
-    raw_event_t *raw = malloc(sizeof(raw_event_t) * (total ? total : 1));
+    // ---- 流し読み: トラックごとに最後まで読み、テンポ・長さ・楽器・数を集める ----
+    uint32_t tempo_cap = 64, tempo_cnt = 0, seq = 0, max_tick = 0;
+    bool any = false;
+    tempo_raw_t *raw = malloc(sizeof(tempo_raw_t) * tempo_cap);
     if (!raw)
+        return fail("out of memory (tempo)");
+    for (int i = 0; i < ntrk; i++)
     {
-        free(buf);
-        err_msg = "out of memory (events)";
-        return false;
-    }
-    uint32_t n = 0;
-    seq = 0;
-    for (int t = 0; t < tracks; t++)
-        n += scan_track(trk_data[t], trk_len[t], raw + n, &seq);
-    free(buf);
-
-    // tick 順 (同じ tick はトラック順・出現順) に並べる
-    qsort(raw, n, sizeof(raw_event_t), cmp_raw);
-
-    // ---- テンポを反映してサンプル位置に換算 ----
-    // 経過時間 = Σ(Δtick × テンポ[us]) / tpb。サンプル = 経過[us] × STREAM_RATE / 1e6
-    // DS 版で変更: 変換後のイベント (8 バイト) は、変換前 (12 バイト) と同じ領域に前から詰めて書く。
-    // 別に確保すると、大きな曲 (1812 年: 約 50 万バイト) で領域が 2 つ要り、ほかの曲の後に読み直すと
-    // メモリが断片化していて確保できなかった。ev[k] (k ≤ i) は raw[i] を読んでから書き、raw[i+1] 以降には届かない
-    // (8k + 8 ≤ 12i + 12)。最後に realloc で縮める。
-    _Static_assert(sizeof(midi_event_t) <= sizeof(raw_event_t), "in-place conversion needs smaller events");
-    midi_event_t *ev = (midi_event_t *)raw;
-
-    uint64_t acc = 0;              // Σ Δtick × us_per_qn
-    uint32_t tempo = 500000, prev_tick = 0, k = 0;
-    const uint64_t denom = (uint64_t)tpb * 1000000ull;
-    for (uint32_t i = 0; i < n; i++)
-    {
-        const uint32_t tick = raw[i].tick;
-        uint32_t d = raw[i].data;
-        acc += (uint64_t)(tick - prev_tick) * tempo;
-        prev_tick = tick;
-        if ((d & 0xFF) == 0xFF)
+        trk_t *t = &trk[i];
+        t->buf = trk_block;
+        t->bsize = TRACK_BUF_TOTAL;
+        trk_reset(t);
+        for (trk_next(t); !t->done; trk_next(t))
         {
-            tempo = d >> 8;
-            if (!tempo)
-                tempo = 500000;
-            song->tempo_changes++;
-            continue;
+            uint32_t d = t->ndata;
+            seq++;
+            if ((d & 0xFF) == 0xFF)
+            {
+                if (tempo_cnt == tempo_cap)
+                {
+                    tempo_raw_t *nr = realloc(raw, sizeof(tempo_raw_t) * tempo_cap * 2);
+                    if (!nr)
+                    {
+                        free(raw);
+                        return fail("out of memory (tempo)");
+                    }
+                    raw = nr;
+                    tempo_cap *= 2;
+                }
+                raw[tempo_cnt++] = (tempo_raw_t){ t->ntick, seq, d >> 8 };
+                continue;
+            }
+            const uint8_t st = d & 0xFF, type = st & 0xF0, chn = st & 0x0F;
+            const uint8_t d1 = (d >> 8) & 0x7F, d2 = (d >> 16) & 0x7F;
+            info->events++;
+            if (!any || t->ntick > max_tick)
+                max_tick = t->ntick;
+            any = true;
+            if (type == 0x90 && d2)
+                info->note_ons++;
+            else if (type == 0xB0)
+            {
+                if (d1 == 7 || d1 == 11)
+                    info->cc_volume++;
+                else if (d1 == 64)
+                    info->cc_sustain++;
+            }
+            else if (type == 0xE0)
+                info->bends++;
+            else if (type == 0xC0 && chn != 9)
+                info->programs[d1] = 1;
         }
-        midi_event_t ne;
-        ne.sample = (uint32_t)(acc * STREAM_RATE / denom);
-        ne.status = d & 0xFF;
-        ne.d1 = (d >> 8) & 0x7F;
-        ne.d2 = (d >> 16) & 0x7F;
-        ne.pad = 0;
-        midi_event_t *e = &ev[k++];
-        *e = ne;
-        if ((e->status & 0xF0) == 0x90 && e->d2)
-            song->note_ons++;
-        else if ((e->status & 0xF0) == 0xB0)
-        {
-            if (e->d1 == 7 || e->d1 == 11)
-                song->cc_volume++;
-            else if (e->d1 == 64)
-                song->cc_sustain++;
-        }
-        else if ((e->status & 0xF0) == 0xE0)
-            song->bends++;
     }
-    // 変換後の大きさに縮める (縮めるだけなので失敗しても元の領域のまま使える)
-    midi_event_t *shrunk = realloc(ev, sizeof(midi_event_t) * (k ? k : 1));
-    if (shrunk)
-        ev = shrunk;
+    info->tempo_changes = tempo_cnt;
 
-    song->ev = ev;
-    song->count = k;
-    song->length_samples = k ? ev[k - 1].sample : 0;
-    song->tracks = tracks;
-    song->tpb = tpb;
-
-    if (!build_notes(song))
+    // テンポの表: tick 順 (同じ tick はトラック順・出現順)。最初は 120BPM
+    qsort(raw, tempo_cnt, sizeof(tempo_raw_t), cmp_tempo);
+    tempo_map = malloc(sizeof(tempo_t) * (tempo_cnt + 1));
+    if (!tempo_map)
     {
-        free(song->ev);
-        memset(song, 0, sizeof(*song));
-        err_msg = "out of memory (notes)";
-        return false;
+        free(raw);
+        return fail("out of memory (tempo)");
     }
+    tempo_map[0] = (tempo_t){ 0, 500000, 0 };
+    tempo_n = 1;
+    for (uint32_t i = 0; i < tempo_cnt; i++)
+    {
+        const tempo_t *p = &tempo_map[tempo_n - 1];
+        tempo_t nt;
+        nt.tick = raw[i].tick;
+        nt.acc = p->acc + (uint64_t)(raw[i].tick - p->tick) * p->us;
+        nt.us = raw[i].us ? raw[i].us : 500000;
+        tempo_map[tempo_n++] = nt;
+    }
+    free(raw);
+    tempo_j = 0;
+    info->length_samples = any ? tick_to_sample(max_tick) : 0;
+
+    // ---- 再生用: 読み口をトラック数で分ける ----
+    uint32_t each = ntrk ? (TRACK_BUF_TOTAL / (uint32_t)ntrk) & ~3u : TRACK_BUF_TOTAL;
+    if (each < TRACK_BUF_MIN)
+        each = TRACK_BUF_MIN;   // 64 トラック × 1KB = 64KB に収まる
+    for (int i = 0; i < ntrk; i++)
+    {
+        trk[i].buf = trk_block + (uint32_t)i * each;
+        trk[i].bsize = each;
+    }
+
+    // ---- リング (ビン): 大きく取れなければ小さく ----
+    for (uint32_t cap = 65536; cap >= 4096 && !ring; cap >>= 1)
+    {
+        ring = malloc(sizeof(midi_event_t) * cap);
+        if (ring)
+            ring_cap = cap;
+    }
+    if (!ring)
+        return fail("out of memory (event ring)");
+
+    midi_rewind();
     err_msg = "";
     return true;
-}
-
-void midi_free(midi_song_t *song)
-{
-    free(song->ev);
-    free(song->notes);
-    memset(song, 0, sizeof(*song));
 }

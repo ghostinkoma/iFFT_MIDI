@@ -65,8 +65,14 @@ typedef struct
 
 void player_get_status(uint32_t hop, player_status_t *st);
 
+// 曲は SD から少しずつ読む (midi.c)。メインループから毎フレーム呼んで、2 秒先まで読み足す
+void player_pump(void);
+
 // ノーツ表示用
 //   player_song_position: 今聞こえている曲内の位置 (サンプル)。再生前は負、止まっていれば false
-//   player_notes        : 読み込んだ曲の音符リスト (開始順)
+//   player_song_serial  : 曲を読んだ・シークしたら変わる番号 (表示を最初から描き直す合図)
+//   player_view_start   : 表示が読み始めるリングの通し番号と、その時点で押されている音 (シークしたとき)
+//   イベントそのものは midi_at() でリングから読む
 bool player_song_position(int32_t *pos);
-const midi_note_t *player_notes(uint32_t *count, uint32_t *max_len);
+uint32_t player_song_serial(void);
+uint32_t player_view_start(const midi_held_t **held, int *n);
