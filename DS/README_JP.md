@@ -8,6 +8,7 @@ DS 単体（追加ハードウェアなし）で、SD カードに置いた MIDI
 - **ROM には MIDI 曲を 1 曲も入れていません。** 曲はすべて SD カード（melonDS では PC のフォルダ）から読みます。
 - 曲と同じ名前の **JPEG 画像**を置くと、再生中に下画面へ表示します。
 - 画面の表示は英語です（曲名・作曲者などは `SongList.txt` の文字のまま。日本語も表示できます）。
+- **ROM のダウンロード**: [release/](release/README_JP.md)（いまの版は **0.9.0**。`release/iFFTMIDI_v0.9.0.nds`）。
 - 詳しい作りと計測の記録は [docs/開発記録.md](docs/開発記録.md)、不具合と修正の一覧は [docs/バグ修正履歴.md](docs/バグ修正履歴.md) にあります
   （英語版: [docs/DevLog.md](docs/DevLog.md)、[docs/BugFixHistory.md](docs/BugFixHistory.md)）。
 
@@ -180,6 +181,7 @@ cd DS\tools\gm_extract
 DS/
 ├─ README.md / README_JP.md      この説明（英語 / 日本語）
 ├─ LICENSE.md / LICENSE_JP.md    この DS 版のライセンス（個人利用は自由、商用は要連絡）
+├─ release/             そのまま動かせる ROM（iFFTMIDI_v<版>.nds）、版ごとの説明、SHA256SUMS.txt
 ├─ docs/                開発記録・バグ修正履歴・検討メモ（英語版と日本語版）
 ├─ Makefile, Makefile.arm9, Makefile.arm7   BlocksDS の rom_arm9arm7 構成
 ├─ build.ps1, run.ps1   ビルドと起動
@@ -190,6 +192,7 @@ DS/
 └─ tools/
     ├─ gm_extract/      SoundFont → 音色データの抽出ツール（元の gm_voice_extract を改造）
     ├─ timing_test/     発音時刻の計測用スクリプト
+    ├─ make_release.ps1 ROM をビルドし、版番号（arm9/source/version.h）つきで release/ に置く
     └─ make_publish.ps1 公開用の一式を作るスクリプト
 ```
 

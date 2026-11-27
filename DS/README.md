@@ -8,6 +8,7 @@ It plays standard MIDI files (SMF) from the SD card on a plain DS, with no extra
 - **The ROM contains no MIDI songs at all.** Every song is read from the SD card (or, in melonDS, from a folder on your PC).
 - If a **JPEG image** with the same name as a song is present, it is shown on the bottom screen while the song plays.
 - The user interface is in English. Song titles and composer names are shown exactly as written in `SongList.txt`, and Japanese text is supported.
+- **Download the ROM**: [release/](release/README.md) (current version **0.9.0**; `release/iFFTMIDI_v0.9.0.nds`).
 - The detailed design notes and measurements are in [docs/DevLog.md](docs/DevLog.md), and the list of bugs and fixes is in [docs/BugFixHistory.md](docs/BugFixHistory.md).
   Japanese versions: [docs/開発記録.md](docs/開発記録.md) and [docs/バグ修正履歴.md](docs/バグ修正履歴.md).
 
@@ -180,6 +181,7 @@ cd DS\tools\gm_extract
 DS/
 ├─ README.md / README_JP.md      this document (English / Japanese)
 ├─ LICENSE.md / LICENSE_JP.md    license of this DS version (free for personal use; contact the author for commercial use)
+├─ release/             ready-to-run ROMs (iFFTMIDI_v<version>.nds), release notes, SHA256SUMS.txt
 ├─ docs/                development log, bug-fix history, study notes (English and Japanese)
 ├─ Makefile, Makefile.arm9, Makefile.arm7   BlocksDS rom_arm9arm7 layout
 ├─ build.ps1, run.ps1   build and start
@@ -190,6 +192,7 @@ DS/
 └─ tools/
     ├─ gm_extract/      SoundFont → voice data extractor (modified from the original gm_voice_extract)
     ├─ timing_test/     scripts for measuring note timing
+    ├─ make_release.ps1 builds the ROM and puts it in release/ with the version number (from arm9/source/version.h)
     └─ make_publish.ps1 script that assembles the files for publishing
 ```
 

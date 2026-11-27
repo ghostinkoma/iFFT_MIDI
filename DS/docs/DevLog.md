@@ -757,6 +757,17 @@ Some notes do not sound (is the voice buffer overflowing?).
   For comparison, `#define NOTEOFF_OLD` at the top of `synth.arm.c` (the old rule).
 - The recording feature (`START_CAPTURE`) could not save, because the SD folder had grown and melonDS's SD image had no room to write 1 MB, so the PC-side recording (WASAPI loopback) was used instead.
 
+### Version number and release ROM (2026-11-28; first public release 0.9.0)
+
+- The version number is defined only in `IFFTMIDI_VERSION` in `arm9/source/version.h`. It is used for the bottom-screen header (`iFFT MIDI DS v0.9.0`), the start-up message,
+  the ROM banner (the Makefile reads it from `version.h`: `iFFT MIDI DS / iFFT additive GM synth v0.9.0 / ghostinkoma`) and the release file name.
+- Numbering is `0.feature.fix`; below 1.0.0 means still in development. 0.9 because the features planned for a GM sound module (128 notes, stereo, all instruments, streaming, display, seeking)
+  are in place, but neither real hardware nor the sound after the streaming rewrite has been checked yet. 1.0.0 will come after confirming it on real hardware.
+- `tools\make_release.ps1`: checks that no test `#define` is left (the first 5 lines of each .c file), builds, puts the ROM at `release\iFFTMIDI_v<version>.nds`
+  and regenerates `release\SHA256SUMS.txt` (stops if that version already exists; `-Force` overwrites). Per-version notes are written by hand in `release\README.md` / `README_JP.md`.
+- The publishing script (`tools\make_publish.ps1`) copies `release\` as `DS\release\`. `!release/*.nds` was added to `.gitignore` so that only the release ROMs go into the repository.
+- 0.9.0: `iFFTMIDI_v0.9.0.nds` (2,806,784 bytes, SHA-256 `72f57150…6247d1e`).
+
 ### English user interface (2026-11-27)
 
 Request: "Make the UI entirely English. It is mostly playback and song titles, so Japanese users will not mind most of the words."
@@ -915,7 +926,9 @@ iFFTMIDI/
 ├─ tools/gm_extract/      SoundFont → voice data extractor (modified original tool; regenerate with make_voices.ps1)
 ├─ compare/               old ROMs for comparison
 ├─ docs/                  study notes, public READMEs (README_github_EN/JP.md), licenses (LICENSE_DS_EN/JP.md), bug-fix history (Japanese / English), this development log in English (DevLog.md)
-├─ tools/make_publish.ps1 assembles the files to put on GitHub in D:\hobby\DS\publish\DS (no songs, ROMs or build output)
+├─ tools/make_publish.ps1 assembles the files to put on GitHub in D:\hobby\DS\publish\DS (no songs or build output; the only ROMs are the release ones in release\)
+├─ tools/make_release.ps1 puts the release ROM at release\iFFTMIDI_v<version>.nds and writes SHA256SUMS.txt
+├─ release/               release ROMs, per-version notes (README.md / README_JP.md), SHA256SUMS.txt
 ├─ build.ps1         build
 ├─ run.ps1           start in melonDS
 ├─ arm9/source/      ARM9: iFFT synthesis, MIDI parsing, screens

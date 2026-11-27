@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "cover.h"
+#include "version.h"
 #include "demo.h"
 #include "drum.h"
 #include "infoscreen.h"
@@ -318,7 +319,7 @@ int main(int argc, char *argv[])
     screens_init();      // 上: ノーツ表示 / 下: 曲情報 + デバッグ用コンソール
     infoscreen_init();
     notes_view_init();
-    printf("iFFT MIDI DS\n");
+    printf("iFFT MIDI DS v%s\n", IFFTMIDI_VERSION);
 
     player_init();
     printf("%s\n", player_storage_info());

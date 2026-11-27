@@ -1,5 +1,7 @@
 build/
 *.nds
+# 配布用の ROM (release/ の中) だけはリポジトリに入れる
+!release/*.nds
 *.elf
 *.map
 *.dump

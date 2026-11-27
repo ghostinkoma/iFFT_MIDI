@@ -4,10 +4,13 @@
 
 BLOCKSDS	?= /opt/wonderful/thirdparty/blocksds/core
 
+# バージョン番号は arm9/source/version.h の IFFTMIDI_VERSION から読む (バナーに出す)
+VERSION		:= $(shell sed -n 's/^\#define IFFTMIDI_VERSION "\(.*\)"/\1/p' arm9/source/version.h)
+
 NAME		:= iFFTMIDI
 GAME_TITLE	:= iFFT MIDI DS
-GAME_SUBTITLE	:= iFFT additive GM synth
-GAME_AUTHOR	:= iFFT_MIDI port
+GAME_SUBTITLE	:= iFFT additive GM synth v$(VERSION)
+GAME_AUTHOR	:= ghostinkoma
 
 # ROM に同梱するファイル (NitroFS)。配布用に曲 (MIDI) は入れない。曲は SD カードに置く (SongList.txt だけ同梱)
 NITROFSDIR	:= nitrofs

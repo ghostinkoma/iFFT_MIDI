@@ -8,6 +8,7 @@
 #include "player.h"
 #include "screens.h"
 #include "text.h"
+#include "version.h"
 
 #define COL(r, g, b) (RGB15(r, g, b) | BIT(15))
 #define C_BG      COL(2, 3, 7)
@@ -94,7 +95,7 @@ void infoscreen_init(void)
 static void draw_header(const char *right)
 {
     fill_rect(0, Y_HEADER, SCREEN_W, 18, C_HEADER);
-    text_draw(&surf, MARGIN, Y_HEADER + 1, "iFFT MIDI DS", C_TITLE);
+    text_draw(&surf, MARGIN, Y_HEADER + 1, "iFFT MIDI DS v" IFFTMIDI_VERSION, C_TITLE);
     if (right)
         text_draw(&surf, SCREEN_W - MARGIN - text_width(right), Y_HEADER + 1, right, C_TEXT);
 }
