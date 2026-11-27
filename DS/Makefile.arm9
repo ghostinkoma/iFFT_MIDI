@@ -1,0 +1,10 @@
+# ARM9 側 (iFFT 合成・MIDI 解析・画面表示)
+# 注意: 既定は Thumb モード。DSP 拡張命令 (SMULWB 等) は ARM モードでしか使えないため、
+#       重いループは *.arm.c / *.arm.cpp というファイル名にする (自動で -marm になる)。
+
+BLOCKSDS	?= /opt/wonderful/thirdparty/blocksds/core
+
+SOURCEDIRS	:= arm9/source
+INCLUDEDIRS	:= arm9/source common
+
+include $(BLOCKSDS)/sys/default_makefiles/rom_arm9arm7/Makefile.arm9

@@ -1,0 +1,8 @@
+# ARM7 側 (サウンドハードウェア制御・将来はドラム ADPCM ミキサー)
+
+BLOCKSDS	?= /opt/wonderful/thirdparty/blocksds/core
+
+SOURCEDIRS	:= arm7/source
+INCLUDEDIRS	:= arm7/source common
+
+include $(BLOCKSDS)/sys/default_makefiles/rom_arm9arm7/Makefile.arm7

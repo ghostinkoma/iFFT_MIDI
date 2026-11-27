@@ -1,0 +1,9 @@
+build/
+*.nds
+*.elf
+*.map
+*.dump
+compile_commands.json
+
+tools/gm_extract/build/
+tools/gm_extract/out_*/
